@@ -19,7 +19,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from meraki_mcp_server import MerakiMCP
 from pydantic import Field
-from meraki_sdk_index import MethodSearch, accepted_parameters, search_terms, unknown_parameters_error
+from meraki_sdk_index import (
+    MethodSearch,
+    accepted_parameters,
+    search_terms,
+    unknown_parameters_error,
+    unsent_parameters_error,
+)
 from meraki_mcp_config import (
     CLIENTS_MAX_PAGES,
     CLIENTS_PER_PAGE,
@@ -557,9 +563,9 @@ def _call_meraki_method_internal(section: str, method: str, params: dict, fetch:
 
         # The SDK drops parameters it does not know, which would turn a misspelled setting
         # into an empty update that looks successful
-        unknown = unknown_parameters_error(method, method_func, params)
-        if unknown and not (READ_ONLY_MODE and is_write):
-            return to_json(unknown)
+        rejected = unsent_parameters_error(method) or unknown_parameters_error(method, method_func, params)
+        if rejected and not (READ_ONLY_MODE and is_write):
+            return to_json(rejected)
 
         blocked = guard_write_operation(method, READ_ONLY_MODE, confirm_destructive_action, params)
         if blocked:
@@ -954,7 +960,8 @@ async def search_methods(keyword: str, section: Optional[str] = None, limit: int
     Args:
         keyword: Search terms (e.g., 'firewall', 'update switch port') or a short phrase
             (e.g., 'wifi password', 'offline devices'). Methods whose name contains every
-            term are returned; if there are none, the closest related methods, best first.
+            term are returned by section; if there are none, a list of the closest related
+            methods, best first.
         section: Optional section to search within (e.g., 'wireless', 'appliance')
         limit: Maximum number of matches to return (default: 50, max: 200)
     """
@@ -988,9 +995,12 @@ async def search_methods(keyword: str, section: Optional[str] = None, limit: int
     related = [] if total_matches else _method_search.related(keyword, section)
     if related:
         total_matches = len(related)
-        for section_name, method in related[:min(limit, SEARCH_RELATED_LIMIT)]:
-            results.setdefault(section_name, []).append(method)
-            returned += 1
+        # A list, because grouping by section would lose the order across sections
+        results = [
+            {"section": section_name, "method": method}
+            for section_name, method in related[:min(limit, SEARCH_RELATED_LIMIT)]
+        ]
+        returned = len(results)
 
     response = {
         "keyword": keyword,

@@ -63,6 +63,28 @@ def unknown_parameters_error(method_name: str, method: Callable, params: Mapping
     return error
 
 
+# Methods that cannot work because the SDK documents these parameters but never sends them.
+# A test compares this with the installed SDK, so that it is updated when the SDK is fixed.
+UNSENT_PARAMETERS = {
+    "deleteOrganizationWirelessSsidsProfilesAssignments": ("ssid", "network"),
+}
+
+
+def unsent_parameters_error(method_name: str) -> dict | None:
+    """Return an error for a method whose parameters the SDK leaves out of the request."""
+    if method_name not in UNSENT_PARAMETERS:
+        return None
+    return {
+        "error": "Not supported by the installed Meraki SDK",
+        "method": method_name,
+        "unsent_parameters": list(UNSENT_PARAMETERS[method_name]),
+        "hint": (
+            "Nothing was sent to Meraki. The SDK leaves these parameters out of the request, so Meraki would not "
+            "know what to change. Make this change in the Meraki dashboard instead"
+        ),
+    }
+
+
 ###################
 # METHOD SEARCH
 ###################
@@ -70,6 +92,7 @@ def unknown_parameters_error(method_name: str, method: Callable, params: Mapping
 # Phrases that mean something else than their separate words.
 _PHRASES = {
     "access points?": "ap",
+    "changed|edited|modified": "configuration change",  # asks what happened, not to change something
     "high availability": "failover",
     "spanning tree": "stp",
     "turn off": "disable",
@@ -142,15 +165,17 @@ _SYNONYMS = {
     "image": "snapshot",
     "photo": "snapshot",
     "footage": "video",
-    "temperature": "sensor",
-    "humidity": "sensor",
+    "temperature": "sensor reading",
+    "humidity": "sensor reading",
     "quarantine": "policy",
     "rogue": "marshal",
     "uptime": "boot availability",
     "lease": "dhcp subnet",
     "failover": "spare redundancy",
     "ha": "spare redundancy",
-    "battery": "sensor",
+    "battery": "sensor reading",
+    "level": "reading",
+    "measurement": "reading",
     "people": "analytics",
     "expire": "license",
     "expiration": "license",
@@ -169,18 +194,35 @@ _SYNONYMS = {
 
 
 def _stem(word: str) -> str:
-    """Reduce a plural to its singular, the same way for queries and indexed words."""
+    """Reduce plurals and verb forms to one form, the same way for queries and indexed words.
+
+    The result need not be a word: "change", "changes", "changed" and "changing" all give "chang".
+    """
     if len(word) > 4 and word.endswith("ies"):
-        return word[:-3] + "y"
-    if len(word) > 4 and word.endswith(("uses", "sses", "ches", "shes", "xes")):
-        return word[:-2]
-    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
-        return word[:-1]
+        word = word[:-3] + "y"
+    elif len(word) > 4 and word.endswith(("uses", "sses", "ches", "shes", "xes")):
+        word = word[:-2]
+    elif len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        word = word[:-1]
+    for ending, shortest in (("ing", 7), ("ed", 6), ("e", 5)):
+        if len(word) >= shortest and word.endswith(ending):
+            return word[:-len(ending)]
     return word
 
 
+_STEMMED_SYNONYMS = {
+    _stem(word): {_stem(synonym) for synonym in synonyms.split()} for word, synonyms in _SYNONYMS.items()
+}
+_REMOVAL = {_stem("delete"), _stem("remove")}
+
+
+def _abbreviates(term: str, words: set[str]) -> bool:
+    """Whether the term is a short form of one of the words, such as "config" for "configuration"."""
+    return len(term) > 3 and any(len(word) >= len(term) + 4 and word.startswith(term) for word in words)
+
+
 def _words(text: str) -> set[str]:
-    """Split text and camelCase names into lowercase singular words."""
+    """Split text and camelCase names into lowercase stemmed words."""
     return {_stem(word.lower()) for word in re.findall(r"[A-Z]+(?![a-z])[0-9]*|[A-Z]?[a-z]+[0-9]*|[0-9]+", text)}
 
 
@@ -207,12 +249,17 @@ class MethodSearch:
     def _index(self) -> list[tuple]:
         if self._entries is None:
             entries = []
+            # Methods on the same thing share their details, because the parameters of
+            # updateNetworkWirelessSsid also tell what getNetworkWirelessSsid returns
+            shared: dict[tuple[str, str], set[str]] = {}
             for section, names in self._methods.items():
                 for name in names:
                     doc = inspect.getdoc(self._resolve(section, name)) or ""
                     summary = doc.partition("\n")[0]
                     details = _words(summary) | _words(" ".join(_DOC_PARAMETER.findall(doc)))
-                    entries.append((section, name, _words(name) | _words(section), details))
+                    subject = shared.setdefault((section, re.sub(r"^(get|update|create|delete)", "", name)), set())
+                    subject |= details
+                    entries.append((section, name, _words(name) | _words(section), subject))
             self._entries = entries
         return self._entries
 
@@ -228,22 +275,32 @@ class MethodSearch:
         spoken = [word for word in spoken if word not in _STOPWORDS] or spoken
         entries = [entry for entry in self._index() if section in (None, entry[0])]
         scores = [0.0] * len(entries)
-        for term in dict.fromkeys(_stem(word) for word in spoken):
-            related = {_stem(word) for word in _SYNONYMS.get(term, "").split()}
+        terms = list(dict.fromkeys(_stem(word) for word in spoken))
+        for term in terms:
+            related = _STEMMED_SYNONYMS.get(term, set())
             points = [
-                max(4 * (term in name), 3 * bool(related & name), 2 * (term in details), 1.5 * bool(related & details))
+                max(
+                    4 * (term in name),
+                    3 * _abbreviates(term, name),
+                    (2.5 + 0.5 * len(related & name)) * bool(related & name),
+                    2 * (term in details),
+                    1.5 * bool(related & details),
+                )
                 for _, _, name, details in entries
             ]
             matches = sum(point > 0 for point in points)
             if matches:
                 weight = math.log(1 + len(entries) / matches)
                 scores = [score + weight * point for score, point in zip(scores, points)]
+        removing = not _REMOVAL.isdisjoint(terms)
         ranked = []
         for score, (name_section, method, name, _) in zip(scores, entries):
             if score:
                 # "networks" is more likely to mean getOrganizationNetworks than getNetwork, and
                 # among similar matches the method with the fewest other words is the most direct
                 score += method.lower().endswith(tuple(spoken)) - 0.3 * len(name)
+                if method.startswith(("delete", "remove")) and not removing:
+                    score /= 2  # don't suggest a deletion to someone who did not ask for one
                 ranked.append((-score, method, name_section))
         ranked.sort()
         return [

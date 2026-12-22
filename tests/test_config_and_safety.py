@@ -1156,6 +1156,25 @@ class SdkIndexTests(unittest.TestCase):
                     problems.append(f"{section}.{name}")
         self.assertEqual([], problems)
 
+    def test_methods_that_cannot_send_their_parameters_are_known(self):
+        import inspect
+        import re
+
+        # Consumed by the SDK's paging helpers or by special cases, not sent under their own name
+        paging = {"total_pages", "direction", "event_log_end_time"}
+        unsent = {}
+        for section, names in self.index.items():
+            for name in names:
+                method = getattr(getattr(self.dashboard, section), name)
+                code = inspect.getsource(method).split('"""', 2)[2]
+                missing = [
+                    parameter for parameter in sdk_index.accepted_parameters(method)
+                    if parameter not in paging and not re.search(rf"\b{parameter}\b", code)
+                ]
+                if missing:
+                    unsent[name] = tuple(missing)
+        self.assertEqual(sdk_index.UNSENT_PARAMETERS, unsent)
+
     def test_unknown_parameters_are_named_with_a_suggestion(self):
         method = self.dashboard.networks.updateNetwork
         self.assertIsNone(sdk_index.unknown_parameters_error("updateNetwork", method, {"networkId": "N", "name": "x"}))
@@ -1177,11 +1196,22 @@ class SdkIndexTests(unittest.TestCase):
             "is my internet down": "getOrganizationUplinksStatuses",
             "guest wifi splash page": "getNetworkWirelessSsidSplashSettings",
             "neighbors of a device": "getDeviceLldpCdp",
+            "battery level": "getOrganizationSensorReadingsLatest",
+            "humidity": "getOrganizationSensorReadingsLatest",
+            "blocked urls": "getNetworkApplianceContentFiltering",
+            "renaming a network": "updateNetwork",
         }.items():
             with self.subTest(phrase=phrase):
                 self.assertIn(expected, [name for _, name in self.search.related(phrase)[:10]])
+        for phrase in ("who changed the config", "config change history", "what changed yesterday"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual("getOrganizationConfigurationChanges", self.search.related(phrase)[0][1])
         self.assertEqual([], self.search.related("xyzzy"))
         self.assertEqual([], self.search.related("!?"))
+        # Deletions rank below the same method for reading, unless asked for
+        names = [name for _, name in self.search.related("who changed the config")]
+        self.assertNotIn("deleteOrganizationConfigTemplate", names)
+        self.assertEqual("deleteNetworkWirelessSsidIdentityPsk", self.search.related("remove a wifi identity psk")[0][1])
         self.assertEqual({"switch"}, {section for section, _ in self.search.related("wifi port", "switch")})
 
 
@@ -1221,6 +1251,10 @@ class DynamicServerSdkTests(unittest.TestCase):
             self.assertEqual("Unknown parameters", call("getNetworkClients", {"networkId": "N", "statues": []})["error"])
             # Not asked to confirm a call that cannot work
             self.assertEqual("Unknown parameters", call("deleteNetwork", {"networkID": "N"})["error"])
+            response = json.loads(module._call_meraki_method_internal(
+                "wireless", "deleteOrganizationWirelessSsidsProfilesAssignments",
+                {"organizationId": "1", "ssid": {"number": 0}}))
+            self.assertEqual(["ssid", "network"], response["unsent_parameters"])
             self.assertEqual([], requests)
 
             self.assertEqual({"ok": True}, call("updateNetwork", {"networkId": "N", "name": "x"}))
@@ -1239,9 +1273,9 @@ class DynamicServerSdkTests(unittest.TestCase):
 
             related = search("block website")
             self.assertTrue(related["_related"])
-            self.assertIn("updateNetworkApplianceContentFiltering", related["results"]["appliance"])
+            self.assertIn("updateNetworkApplianceContentFiltering", [match["method"] for match in related["results"]])
             many = search("who is connected")
-            self.assertLessEqual(sum(len(v) for v in many["results"].values()), module.SEARCH_RELATED_LIMIT)
+            self.assertLessEqual(len(many["results"]), module.SEARCH_RELATED_LIMIT)
             self.assertNotIn("_related", search("delete a network"))
             self.assertIn("deleteNetwork", search("delete a network")["results"]["networks"])
             self.assertEqual(0, search("xyzzy")["total_matches"])
