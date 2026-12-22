@@ -393,14 +393,14 @@ This guide provides a comprehensive overview of the curated network tools availa
 ## Network Management Tools
 
 ### Network Monitoring
-- **`get_network_events(network_id, timespan, per_page)`** - Get network events history
+- **`get_network_events(network_id, timespan, per_page, product_type, max_pages)`** - Get the events of the last `timespan` seconds, newest first
 - **`get_network_event_types(network_id)`** - Get available network event types
-- **`get_network_alerts_history(network_id, timespan)`** - Get network alerts history
+- **`get_network_alerts_history(network_id, per_page)`** - Get network alerts history
 - **`get_network_alerts_settings(network_id)`** - Get network alerts settings
 - **`update_network_alerts_settings(network_id, defaultDestinations, alerts)`** - Update network alerts settings
 
 ### Client Management
-- **`get_clients(network_id, timespan)`** - Get a list of clients from a network
+- **`get_clients(network_id, timespan, statuses, per_page, max_pages)`** - Get clients from a network. Meraki can omit clients, so the list may be incomplete
 - **`get_client_details(network_id, client_id)`** - Get details for a specific client
 - **`get_client_usage(network_id, client_id)`** - Get the usage history for a client
 - **`get_client_policy(network_id, client_id)`** - Get the policy for a specific client
@@ -454,7 +454,7 @@ This guide provides a comprehensive overview of the curated network tools availa
 
 ### Advanced Wireless Management
 - **`get_wireless_rf_profiles(network_id)`** - Get wireless RF profiles for a network
-- **`create_wireless_rf_profile(network_id, name, band_selection_type, **kwargs)`** - Create a wireless RF profile
+- **`create_wireless_rf_profile(network_id, name, band_selection_type, ...)`** - Create a wireless RF profile, with optional band, bitrate and per-SSID settings
 - **`get_wireless_channel_utilization(network_id, timespan)`** - Get wireless channel utilization history
 - **`get_wireless_signal_quality(network_id, timespan)`** - Get wireless signal quality history
 - **`get_wireless_connection_stats(network_id, timespan)`** - Get wireless connection statistics

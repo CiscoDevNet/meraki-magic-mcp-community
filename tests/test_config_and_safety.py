@@ -717,6 +717,16 @@ class ToolSchemaTests(unittest.TestCase):
                 if filename == "meraki-mcp-dynamic.py":
                     self.assertEqual(expected_writes, actual)
 
+    def test_rf_profile_needs_only_its_documented_arguments(self):
+        with patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "READ_ONLY_MODE": "false"}, clear=True
+        ), fake_meraki_module():
+            module = load_script_module("meraki-mcp.py", "test_rf_profile")
+            asyncio.run(module.mcp.call_tool("create_wireless_rf_profile", {
+                "network_id": "N_1", "name": "p", "band_selection_type": "ap", "min_bitrate_type": "band"}))
+            self.assertEqual({"bandSelectionType": "ap", "minBitrateType": "band"},
+                             module.dashboard.calls[0]["kwargs"])
+
     def test_explicit_null_reaches_tool(self):
         with patch.dict(
             os.environ, {"MERAKI_API_KEY": "dummy", "ENABLE_FILE_CACHING": "false"}, clear=True
@@ -1419,7 +1429,225 @@ class DynamicServerCacheTests(unittest.TestCase):
             self.assertEqual({"items": [1, 2, 3]}, result)
 
 
+    def test_any_write_clears_cached_reads_of_every_section(self):
+        with patch.dict(
+            os.environ,
+            {"MERAKI_API_KEY": "dummy", "READ_ONLY_MODE": "false", "ENABLE_FILE_CACHING": "false"}, clear=True
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_cross_section")
+            devices = ["Q1"]
+
+            def claim(networkId, serials):
+                devices.extend(serials)
+                raise TimeoutError("applied, but the response was lost")
+
+            module.dashboard.organizations = types.SimpleNamespace(
+                getOrganizationDevices=lambda organizationId: list(devices))
+            module.dashboard.networks = types.SimpleNamespace(claimNetworkDevices=claim)
+
+            def read():
+                return json.loads(module._call_meraki_method_internal(
+                    "organizations", "getOrganizationDevices", {"organizationId": "1"}))
+
+            self.assertEqual(["Q1"], read())
+            module._call_meraki_method_internal(
+                "networks", "claimNetworkDevices", {"networkId": "N_1", "serials": ["Q2"]})
+            self.assertEqual(["Q1", "Q2"], read())
+
+    def test_read_overlapping_a_write_is_not_cached(self):
+        with patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "ENABLE_FILE_CACHING": "false"}, clear=True
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_overlap")
+            # A write finishing while the read is in flight clears the cache
+            module.dashboard.networks = types.SimpleNamespace(
+                getNetwork=lambda networkId: module.cache.clear() or {"name": "old"})
+            module._call_meraki_method_internal("networks", "getNetwork", {"networkId": "N_1"})
+            self.assertEqual({}, module.cache.cache)
+
+    def test_common_list_tools_request_every_page(self):
+        with patch.dict(
+            os.environ,
+            {"MERAKI_API_KEY": "dummy", "MERAKI_ORG_ID": "1", "ENABLE_FILE_CACHING": "false"}, clear=True
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_all_pages")
+            asyncio.run(module.getOrganizationDevices())
+            asyncio.run(module.getOrganizationNetworks())
+            self.assertEqual(["all"] * 2, [call["kwargs"]["total_pages"] for call in module.dashboard.calls])
+
+    def test_client_lists_use_small_pages_and_say_they_may_be_incomplete(self):
+        import tempfile
+
+        clients = [{"id": f"k{i}", "description": "x" * 50} for i in range(400)]
+        for count, truncated in [(3, False), (400, True)]:
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"MERAKI_API_KEY": "dummy", "RESPONSE_CACHE_DIR": directory}, clear=True
+            ), fake_runtime_modules():
+                seen = []
+
+                def fake(networkId, **kwargs):
+                    seen.append(kwargs)
+                    return clients[:count]
+
+                module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_clients")
+                module.clients_dashboard.networks.getNetworkClients = fake
+                response = json.loads(asyncio.run(module.getNetworkClients("N_1")))
+                self.assertEqual([{"timespan": 86400, "perPage": 25, "total_pages": 10}], seen)
+                self.assertIn("may be incomplete", response["_note"])
+                self.assertEqual(truncated, "_full_response_cached" in response)
+                if not truncated:
+                    self.assertEqual(clients[:count], response["clients"])
+
+                manual = load_script_module("meraki-mcp.py", "test_manual_clients")
+                manual.clients_dashboard.networks.getNetworkClients = fake
+                response = json.loads(manual.get_clients("N_1"))
+                self.assertEqual(seen[0], seen[1])
+                self.assertIn("may be incomplete", response["_note"])
+                self.assertEqual(count, len(response["clients"]))
+
+    def _stalling_clients(self, statuses, calls):
+        """The real SDK method, answering each request with the next entry: clients or an HTTP error."""
+        import httpx
+        import meraki
+
+        def respond(request):
+            calls.append(dict(request.url.params))
+            answer = statuses[len(calls) - 1]
+            if isinstance(answer, int):
+                return httpx.Response(answer, json={"errors": ["failed"]})
+            link = f'<{request.url.copy_set_param("startingAfter", len(calls))}>; rel="next"'
+            return httpx.Response(200, json=[{"id": i} for i in answer], headers={"Link": link})
+
+        sdk = meraki.DashboardAPI(api_key="dummy", suppress_logging=True, smart_flow_enabled=False,
+                                  **config.CLIENTS_SDK_OPTIONS)
+        headers = sdk._session._client.headers
+        sdk._session._client = httpx.Client(transport=httpx.MockTransport(respond), headers=headers)
+        sdk._session._sleep = lambda seconds: None
+        return sdk.networks.getNetworkClients
+
+    def test_failed_client_page_keeps_earlier_pages_and_falls_back(self):
+        import meraki
+
+        def fetch(statuses):
+            calls = []
+            clients = config.fetch_network_clients(
+                self._stalling_clients(statuses, calls), "N_1", perPage=25, total_pages=3, statuses=["Online"])
+            return [c["id"] for c in clients], clients.page_failed, calls
+
+        ids, failed, calls = fetch([["a", "b"], ["c"], ["d"]])
+        self.assertEqual((["a", "b", "c", "d"], False, 3), (ids, failed, len(calls)))
+
+        ids, failed, calls = fetch([["a", "b"], 504, ["b", "z"]])
+        self.assertEqual((["a", "b", "z"], True, 3), (ids, failed, len(calls)))
+        self.assertEqual("100", calls[2]["perPage"])
+        self.assertNotIn("startingAfter", calls[2])
+        self.assertEqual("Online", calls[2]["statuses[]"])
+
+        self.assertEqual((["a"], True), fetch([["a"], 504, 504])[:2])
+        self.assertEqual((["z"], True), fetch([504, ["z"]])[:2])
+        for statuses in [[504, 504], [404]]:
+            with self.subTest(statuses=statuses), self.assertRaises(meraki.exceptions.APIError):
+                fetch(statuses)
+
+    def test_partial_client_lists_are_marked_and_not_cached(self):
+        with patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "ENABLE_FILE_CACHING": "false"}, clear=True
+        ), fake_runtime_modules():
+            dynamic = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_clients_partial")
+            manual = load_script_module("meraki-mcp.py", "test_manual_clients_partial")
+            api_error = sys.modules["meraki"].exceptions.APIError
+
+            def stalls(networkId, perPage, **kwargs):
+                yield {"id": "a"}
+                if perPage == 25:
+                    raise api_error("504")
+                yield {"id": "z"}
+
+            for module in (dynamic, manual):
+                module.clients_dashboard.networks.getNetworkClients = stalls
+            for response in (asyncio.run(dynamic.getNetworkClients("N_1")), manual.get_clients("N_1")):
+                response = json.loads(response)
+                self.assertEqual([{"id": "a"}, {"id": "z"}], response["clients"])
+                self.assertIn("failed to return one of the pages", response["_note"])
+            self.assertEqual({}, dynamic.cache.cache)
+
+            dynamic.clients_dashboard.networks.getNetworkClients = lambda networkId, **kwargs: [{"id": "a"}]
+            for _ in range(2):
+                response = json.loads(asyncio.run(dynamic.getNetworkClients("N_1")))
+                self.assertIn("may be incomplete", response["_note"])
+            self.assertEqual(1, len(dynamic.cache.cache))
+
+    def test_client_list_errors_are_passed_through(self):
+        with patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "ENABLE_FILE_CACHING": "false"}, clear=True
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_clients_error")
+
+            def fail(networkId, **kwargs):
+                raise TimeoutError("timed out")
+
+            module.clients_dashboard.networks.getNetworkClients = fail
+            self.assertEqual({"error": "timed out", "type": "TimeoutError"},
+                             json.loads(asyncio.run(module.getNetworkClients("N_1"))))
+
+    def test_cached_response_slices_are_bounded(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "RESPONSE_CACHE_DIR": directory}, clear=True
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_slice")
+            path = module.save_response_to_file(list(range(500)), "networks", "getX", {})
+            for offset, limit, expected in [(0, -1, [0]), (-5, 2, [0, 1]), (0, 1000, list(range(100)))]:
+                with self.subTest(offset=offset, limit=limit):
+                    response = json.loads(asyncio.run(module.get_cached_response(path, offset, limit)))
+                    self.assertEqual(expected, response["data"])
+
+
 class ManualServerSdkCompatibilityTests(unittest.TestCase):
+    def test_manual_tools_only_send_parameters_the_sdk_accepts(self):
+        """The SDK silently drops unknown parameters, so a wrong name looks like success."""
+        import ast
+        import inspect
+        import re
+
+        try:
+            import meraki
+        except ImportError:
+            self.skipTest("Meraki SDK is not installed")
+        dashboard = meraki.DashboardAPI(api_key="dummy", suppress_logging=True)
+
+        def accepted(method):
+            names = set(inspect.signature(method).parameters)
+            for block in re.findall(r"(?:body|query|array)_params = \[(.*?)\]", inspect.getsource(method), re.S):
+                names |= set(re.findall(r"\"(\w+)\"", block))
+            return names
+
+        checked, unsupported = 0, []
+        for tool in ast.parse((ROOT / "meraki-mcp.py").read_text()).body:
+            if not isinstance(tool, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            nodes = list(ast.walk(tool))
+            # Names collected in a kwargs dict, through a literal, an assignment or _build_kwargs()
+            sent = {n.slice.value for n in nodes if isinstance(n, ast.Subscript)
+                    and isinstance(n.slice, ast.Constant) and getattr(n.value, "id", "") == "kwargs"}
+            for n in nodes:
+                if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "kwargs" and isinstance(n.value, ast.Dict):
+                    sent |= {k.value for k in n.value.keys if isinstance(k, ast.Constant)}
+                if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_build_kwargs":
+                    sent |= {k.arg for k in n.keywords}
+            for n in nodes:
+                match = isinstance(n, ast.Call) and re.fullmatch(r"dashboard\.(\w+)\.(\w+)", ast.unparse(n.func))
+                if match:
+                    names = {k.arg for k in n.keywords if k.arg}
+                    if any(k.arg is None for k in n.keywords):
+                        names |= sent
+                    checked += len(names)
+                    unknown = names - accepted(getattr(getattr(dashboard, match[1]), match[2]))
+                    unsupported += [f"{tool.name}: {name}" for name in sorted(unknown)]
+        self.assertGreater(checked, 40)
+        self.assertEqual([], unsupported)
+
     def test_every_manual_tool_calls_a_method_the_installed_sdk_provides(self):
         import re
 
@@ -1550,6 +1778,30 @@ class ManualServerFixedToolTests(unittest.TestCase):
         }], sent)
         self.assertIn("Nothing to update", module.update_appliance_content_filtering("N_1"))
         self.assertEqual(1, len(sent))
+
+    def test_network_events_stop_at_the_time_window(self):
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        with self._load("a"), fake_runtime_modules():
+            module = load_script_module("meraki-mcp.py", "test_manual_events")
+            calls = []
+
+            def fake(network_id, total_pages, perPage, endingBefore=None, productType=None):
+                """One event per hour going back forever, two per page."""
+                calls.append(endingBefore)
+                end = datetime.fromisoformat(endingBefore) if endingBefore else now
+                times = [end - timedelta(hours=h) for h in (1, 2)]
+                return {"pageStartAt": times[-1].isoformat(), "pageEndAt": end.isoformat(),
+                        "events": [{"occurredAt": t.isoformat().replace("+00:00", "Z")} for t in times]}
+
+            module.dashboard.networks.getNetworkEvents = fake
+            result = json.loads(module.get_network_events("N_1", timespan=int(3.5 * 3600)))
+            self.assertEqual((3, False, 2), (len(result["events"]), result["truncated"], len(calls)))
+
+            calls.clear()
+            result = json.loads(module.get_network_events("N_1", timespan=86400, max_pages=3))
+            self.assertEqual((6, True, 3), (len(result["events"]), result["truncated"], len(calls)))
 
     def test_manual_disruptive_tools_require_confirmation(self):
         with self._load("a"), fake_runtime_modules():
