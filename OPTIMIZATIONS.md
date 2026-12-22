@@ -64,7 +64,7 @@ cache_clear
 ### How It Works:
 - Treats every SDK method that is not a `get*`/`list*` read as a write (create, update, delete, reboot, wipe, bulk, etc.)
 - If `READ_ONLY_MODE=true`, blocks write operations with clear error
-- If `READ_ONLY_MODE=false`, destructive operations (`delete*`, `remove*`, `release*`, `wipe*`, `unenroll*`, `uninstall*`, `revoke*`, `detach*`, and bulk `*Delete` methods) still require `confirm_destructive_action=true`
+- If `READ_ONLY_MODE=false`, destructive operations (`delete*`, `remove*`, `release*`, `wipe*`, `unenroll*`, `uninstall*`, `revoke*`, `detach*`; disruptive ones such as `reboot*`, `split*`, `move*` and `cycle*`; bulk `*Delete` methods; and action batches that contain any of these) still require `confirm_destructive_action=true`
 - `call_meraki_api` only reaches public methods of the listed SDK sections; client internals are not callable
 - Read operations work normally
 - Can be toggled anytime via the MCP client `env` or process environment

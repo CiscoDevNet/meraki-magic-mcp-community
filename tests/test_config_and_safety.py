@@ -245,6 +245,41 @@ class ConfigTests(unittest.TestCase):
                 self.assertFalse(config.is_destructive_operation(method))
 
 
+    def test_disruptive_operations_require_confirmation(self):
+        for method in [
+            "rebootDevice",
+            "shutdownNetworkSmDevices",
+            "splitNetwork",
+            "unbindNetwork",
+            "cycleDeviceSwitchPorts",
+            "moveOrganizationLicenses",
+            "createNetworkApplianceDevicesRedundancySwap",
+            "generateAdministeredIdentitiesMeApiKeys",
+        ]:
+            with self.subTest(method=method):
+                self.assertTrue(config.is_destructive_operation(method))
+        self.assertFalse(config.is_destructive_operation("generateDeviceCameraSnapshot"))
+
+    def test_action_batches_with_destructive_operations_require_confirmation(self):
+        def guard(actions, confirm=False, read_only=False):
+            return config.guard_write_operation(
+                "createOrganizationActionBatch", read_only, confirm, {"actions": actions}
+            )
+
+        update = {"resource": "/networks/N_1", "operation": "update", "body": {}}
+        self.assertIsNone(guard([update]))
+        for operation in ["destroy", "remove", "unbind", "Destroy", "someFutureOperation", None]:
+            with self.subTest(operation=operation):
+                actions = [update, {"resource": "/networks/N_2", "operation": operation, "body": {}}]
+                blocked = json.loads(guard(actions))
+                self.assertEqual([f"{operation} /networks/N_2"], blocked["actions_requiring_confirmation"])
+                self.assertIsNone(guard(actions, confirm=True))
+                self.assertIn("READ_ONLY_MODE", guard(actions, confirm=True, read_only=True))
+        for malformed in [None, "destroy", ["destroy"], [{}]]:
+            with self.subTest(malformed=malformed):
+                self.assertIsNotNone(guard(malformed))
+
+
 class SdkClassificationDriftTests(unittest.TestCase):
     """Run against the installed Meraki SDK so upgrades cannot silently add unreviewed verbs."""
 
@@ -298,7 +333,58 @@ class SdkClassificationDriftTests(unittest.TestCase):
         self.assertEqual([], missed)
 
 
+    def test_destructive_sdk_methods_do_not_use_a_safe_batch_operation(self):
+        import inspect
+        import re
+
+        import meraki
+
+        batch = meraki.DashboardAPI(api_key="dummy", suppress_logging=True).batch
+        checked, missed = 0, []
+        for section in vars(batch).values():
+            for name in dir(section):
+                if name.startswith("_") or not config.is_destructive_operation(name):
+                    continue
+                match = re.search(r'"operation": "([^"]+)"', inspect.getsource(getattr(section, name)))
+                if match:
+                    checked += 1
+                    if match[1] in config.SAFE_BATCH_OPERATIONS:
+                        missed.append(f"{name}: {match[1]}")
+        self.assertGreater(checked, 50)
+        self.assertEqual([], missed)
+
+
 class DynamicServerSafetyTests(unittest.TestCase):
+    def test_destructive_action_batch_requires_and_strips_confirmation(self):
+        with patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "READ_ONLY_MODE": "false", "ENABLE_FILE_CACHING": "false"},
+            clear=True,
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_batch")
+            params = {"organizationId": "1", "confirmed": True,
+                      "actions": [{"resource": "/networks/N_1", "operation": "destroy", "body": {}}]}
+            args = ("organizations", "createOrganizationActionBatch")
+            self.assertTrue(json.loads(module._call_meraki_method_internal(*args, params))["confirmation_required"])
+            self.assertEqual([], module.dashboard.calls)
+            module._call_meraki_method_internal(*args, {**params, config.CONFIRM_DESTRUCTIVE_ACTION_PARAM: True})
+            self.assertEqual(params, module.dashboard.calls[0]["kwargs"])
+
+    def test_read_caller_never_runs_a_write(self):
+        with patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "READ_ONLY_MODE": "false", "ENABLE_FILE_CACHING": "false"},
+            clear=True,
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_read_caller")
+
+            def call(method):
+                return json.loads(asyncio.run(module.call_meraki_api_read(
+                    "networks", method, {"networkId": "N_1", config.CONFIRM_DESTRUCTIVE_ACTION_PARAM: True})))
+
+            for method in ["deleteNetwork", "updateNetwork", "createNetworkGroupPolicy"]:
+                self.assertIn("only runs get*/list*", call(method)["error"])
+            self.assertEqual([], module.dashboard.calls)
+            self.assertEqual("getNetwork", call("getNetwork")["method"])
+
     def test_inventory_release_requires_write_mode_and_confirmation(self):
         for read_only, confirmed, expected_error in [
             ("true", False, "Write operation blocked - READ_ONLY_MODE is enabled"),
@@ -607,6 +693,29 @@ class ToolSchemaTests(unittest.TestCase):
                                 option.get("type") for option in prop.get("anyOf", [])
                             ]
                             self.assertIn("null", types_allowed, f"{tool.name}.{name}")
+
+    def test_tools_are_annotated_as_read_only_or_destructive(self):
+        import inspect
+
+        writes = {
+            "meraki-mcp.py": {"delete_network", "reboot_device", "ping_device", "create_action_batch"},
+            "meraki-mcp-dynamic.py": {"call_meraki_api", "updateDeviceSwitchPort", "cache_clear", "clear_cached_files"},
+        }
+        for filename, expected_writes in writes.items():
+            with self.subTest(filename=filename), patch.dict(
+                os.environ, {"MERAKI_API_KEY": "dummy", "ENABLE_FILE_CACHING": "false"}, clear=True
+            ), fake_meraki_module():
+                module = load_script_module(filename, "test_annotations")
+                tools = {tool.name: tool for tool in module.mcp._tool_manager.list_tools()}
+                actual = {name for name, tool in tools.items() if not tool.annotations.readOnlyHint}
+                self.assertLessEqual(expected_writes, actual)
+                for name, tool in tools.items():
+                    self.assertEqual(name in actual, tool.annotations.destructiveHint, name)
+                    if filename == "meraki-mcp.py":
+                        guarded = "_guard_write(" in inspect.getsource(getattr(module, name))
+                        self.assertEqual(name in actual, guarded, name)
+                if filename == "meraki-mcp-dynamic.py":
+                    self.assertEqual(expected_writes, actual)
 
     def test_explicit_null_reaches_tool(self):
         with patch.dict(
@@ -1175,6 +1284,30 @@ class HttpAuthTests(unittest.TestCase):
                                 self.assertEqual(400, client.post("/messages/").status_code)
 
 
+    def test_exposed_http_without_a_token_is_refused(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIn("refusing", config.missing_auth_error("0.0.0.0", None))
+            self.assertIn("refusing", config.missing_auth_error("192.168.1.5", None))
+            self.assertIsNone(config.missing_auth_error("0.0.0.0", self.TOKEN))
+            for host in config.LOOPBACK_HOSTS:
+                self.assertIsNone(config.missing_auth_error(host, None))
+        with patch.dict(os.environ, {"MCP_ALLOW_UNAUTHENTICATED": "true"}, clear=True):
+            self.assertIsNone(config.missing_auth_error("0.0.0.0", None))
+
+    def test_servers_exit_when_exposed_without_a_token(self):
+        if not fastmcp_available():
+            self.skipTest("mcp is not installed")
+        for filename in ("meraki-mcp.py", "meraki-mcp-dynamic.py"):
+            for transport in ("http", "sse"):
+                with self.subTest(filename=filename, transport=transport), patch.dict(
+                    os.environ,
+                    {"MERAKI_API_KEY": "dummy", "MCP_TRANSPORT": transport, "MCP_HOST": "0.0.0.0",
+                     "ENABLE_FILE_CACHING": "false"}, clear=True
+                ), fake_meraki_module():
+                    with self.assertRaises(SystemExit):
+                        load_script_module(filename, "test_exposed_server")
+
+
 class DeploymentDefaultsTests(unittest.TestCase):
     def test_container_runs_as_an_unprivileged_user(self):
         import re
@@ -1185,10 +1318,10 @@ class DeploymentDefaultsTests(unittest.TestCase):
         self.assertNotIn(users[-1], ("root", "0"))
         self.assertIn("meraki_mcp_config.py", dockerfile)
 
-    def test_compose_publishes_on_loopback_by_default_and_passes_the_token(self):
+    def test_compose_publishes_on_loopback_by_default_and_requires_the_token(self):
         compose = (ROOT / "docker-compose.yml").read_text()
         self.assertIn('"${MCP_PUBLISH_HOST:-127.0.0.1}:8000:8000"', compose)
-        self.assertIn("MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}", compose)
+        self.assertIn("MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?", compose)
         for name, default in (("RESPONSE_CACHE_MAX_AGE_HOURS", 24), ("RESPONSE_CACHE_MAX_MB", 100)):
             self.assertIn(f"{name}: ${{{name}:-{default}}}", compose)
 
@@ -1394,6 +1527,42 @@ class ManualServerFixedToolTests(unittest.TestCase):
             response = json.loads(module.create_switch_vlan("N_1", 20, "Voice"))
             self.assertEqual("Write operation blocked - READ_ONLY_MODE is enabled", response["error"])
             self.assertEqual([], module.dashboard.calls)
+
+
+    def test_content_filtering_reaches_the_api_and_never_sends_an_empty_update(self):
+        try:
+            import meraki
+        except ImportError:
+            self.skipTest("Meraki SDK is not installed")
+        with self._load("a"), fake_runtime_modules():
+            module = load_script_module("meraki-mcp.py", "test_manual_content_filtering")
+        appliance = meraki.DashboardAPI(api_key="dummy", suppress_logging=True).appliance
+        sent = []
+        appliance._session.put = lambda metadata, resource, payload: sent.append(payload) or {}
+        module.dashboard.appliance = appliance
+
+        module.update_appliance_content_filtering(
+            "N_1", allowed_url_patterns=[], blocked_url_patterns=["example.org"],
+            blocked_url_categories=["meraki:contentFiltering/category/C1"], url_category_list_size="fullList")
+        self.assertEqual([{
+            "allowedUrlPatterns": [], "blockedUrlPatterns": ["example.org"],
+            "blockedUrlCategories": ["meraki:contentFiltering/category/C1"], "urlCategoryListSize": "fullList",
+        }], sent)
+        self.assertIn("Nothing to update", module.update_appliance_content_filtering("N_1"))
+        self.assertEqual(1, len(sent))
+
+    def test_manual_disruptive_tools_require_confirmation(self):
+        with self._load("a"), fake_runtime_modules():
+            module = load_script_module("meraki-mcp.py", "test_manual_disruptive")
+            batch = [{"resource": "/networks/N_1", "operation": "destroy", "body": {}}]
+            for tool, args in [(module.reboot_device, ("Q2",)), (module.cycle_switch_ports, ("Q2", ["1"])),
+                               (module.create_action_batch, ("1", batch))]:
+                with self.subTest(tool=tool.__name__):
+                    module.dashboard.calls.clear()
+                    self.assertTrue(json.loads(tool(*args))["confirmation_required"])
+                    self.assertEqual([], module.dashboard.calls)
+                    tool(*args, confirm_destructive_action=True)
+                    self.assertEqual(1, len(module.dashboard.calls))
 
 
 class ManualServerSafetyTests(unittest.TestCase):

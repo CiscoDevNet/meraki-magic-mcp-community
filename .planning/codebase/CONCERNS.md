@@ -6,11 +6,17 @@ This replaces the 2026-03-27 audit. Items from that audit that have since been f
 
 ## Security Considerations
 
-**HTTP authentication is optional and there is no TLS:**
-- Risk: The bearer token (`MCP_AUTH_TOKEN`) is opt-in, so an HTTP server bound to a non-loopback address without it is open to anyone who can reach the port. The server does not terminate TLS, so tokens and Meraki data cross the network in plain text unless a reverse proxy adds HTTPS. All holders of the token share one identity; there are no per-user credentials or audit trail.
+**One shared HTTP token and no TLS:**
+- Risk: The server does not terminate TLS, so tokens and Meraki data cross the network in plain text unless a reverse proxy adds HTTPS. All holders of the token share one identity; there are no per-user credentials or audit trail.
 - Files: `meraki_mcp_config.py`, `meraki-mcp.py`, `meraki-mcp-dynamic.py`
-- Current mitigation: Startup warning for a non-loopback bind without a token; `docker-compose.yml` publishes on the host loopback by default; `READ_ONLY_MODE` defaults to `true`.
-- Recommendations: Consider refusing to start on a non-loopback address without a token (with an explicit opt-out), and MCP OAuth for multi-user deployments.
+- Current mitigation: The server refuses a non-loopback bind without a token unless `MCP_ALLOW_UNAUTHENTICATED=true`; `docker-compose.yml` requires a token and publishes on the host loopback by default; `READ_ONLY_MODE` defaults to `true`.
+- Recommendations: Consider MCP OAuth for multi-user deployments.
+
+**Destructive confirmation is set by the model:**
+- Risk: `confirm_destructive_action` is an ordinary tool argument, so a model can set it without asking anyone.
+- Files: `meraki_mcp_config.py`, `meraki_mcp_server.py`
+- Current mitigation: Tools carry read-only/destructive annotations for clients to prompt on, reads have their own tool, and the refusal message tells the model to ask the user.
+- Recommendations: Consider MCP elicitation for clients that support it.
 
 **Cached responses on disk contain Meraki data:**
 - Risk: Large dynamic responses are written to `RESPONSE_CACHE_DIR` with the request parameters and full payload, which can include secrets such as SSID pre-shared keys. `get_cached_response` and `list_cached_responses` expose them over MCP.

@@ -22,7 +22,7 @@ RUN chmod 755 entrypoint.sh
 RUN mkdir -p /app/.meraki_cache && chown mcp:mcp /app/.meraki_cache && chmod 700 /app/.meraki_cache
 
 # Default configuration for Docker (HTTP mode, bind to all interfaces inside the container).
-# Set MCP_AUTH_TOKEN to require "Authorization: Bearer <token>" on every request.
+# MCP_AUTH_TOKEN is required: the server refuses to listen on 0.0.0.0 without it.
 ENV MCP_TRANSPORT=http
 ENV MCP_HOST=0.0.0.0
 ENV MCP_PORT=8000

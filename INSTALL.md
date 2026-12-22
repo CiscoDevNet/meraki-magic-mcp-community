@@ -113,7 +113,7 @@ export READ_ONLY_MODE=true
 
 Optional tuning: `ENABLE_CACHING`, `CACHE_TTL_SECONDS`, `CACHE_MAX_ITEMS`, `ENABLE_FILE_CACHING`, `MAX_RESPONSE_TOKENS`, `MAX_PER_PAGE`, `RESPONSE_CACHE_DIR`, `RESPONSE_CACHE_MAX_AGE_HOURS`, `RESPONSE_CACHE_MAX_MB`.
 
-`READ_ONLY_MODE` defaults to `true`. Set it to `false` only when you intend to make changes. Delete/remove calls also require `confirm_destructive_action=true`.
+`READ_ONLY_MODE` defaults to `true`. Set it to `false` only when you intend to make changes. Delete, remove and disruptive calls (such as reboots), and action batches that contain them, also require `confirm_destructive_action=true`.
 
 `MERAKI_PYTHON_SDK_CALLER` defaults to `MagicMCP CiscoDevNet` and identifies MCP requests in Meraki API usage records. Custom values must follow the [Meraki user agent format](https://developer.cisco.com/meraki/api-v1/user-agents-overview/).
 
@@ -386,7 +386,7 @@ export MCP_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe
 
 Requests without `Authorization: Bearer <token>` get `401 Unauthorized`. Clients then need the same token; the mcp-remote examples below show how.
 
-- Keep `MCP_HOST=127.0.0.1` (the default) unless other machines must connect. The server warns at startup when it listens on another address without a token.
+- Keep `MCP_HOST=127.0.0.1` (the default) unless other machines must connect. The server refuses to start on any other address without a token. Set `MCP_ALLOW_UNAUTHENTICATED=true` only if something else controls access to the port.
 - The token is sent in plain text over HTTP. For access across a network, put the server behind a reverse proxy that terminates TLS (HTTPS).
 - Both servers enforce `MCP_AUTH_TOKEN` for Streamable HTTP and SSE when started with Python, the FastMCP CLI, or the exported ASGI app.
 
@@ -470,7 +470,10 @@ Docker provides the simplest way to deploy the MCP server remotely.
 ```bash
 export MERAKI_API_KEY="your_api_key_here"
 export MERAKI_ORG_ID="your_org_id_here"
+export MCP_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 ```
+
+The container refuses to start without `MCP_AUTH_TOKEN`. Save the value: clients need it to connect.
 
 Do not keep credentials in a project `.env` file. Compose interpolates `MERAKI_API_KEY` from the host environment (a leftover `.env` in the project directory is Compose's default interpolation source, not used by the Python server).
 
@@ -481,10 +484,9 @@ docker compose up -d
 
 The server starts on `http://localhost:8000/mcp` using the dynamic MCP (full API). The default `docker-compose.yml` publishes the port on the host's loopback interface only, so other machines cannot connect.
 
-To accept connections from other machines, publish on all interfaces and require a token:
+To accept connections from other machines, publish on all interfaces:
 ```bash
 export MCP_PUBLISH_HOST=0.0.0.0
-export MCP_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 docker compose up -d
 ```
 
@@ -497,7 +499,7 @@ curl -s -X POST http://localhost:8000/mcp \
   -d '{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}},"id":1}'
 ```
 
-You should see a JSON response with `serverInfo.name` = "Meraki Magic MCP - Full API". Leave out the `Authorization` line if `MCP_AUTH_TOKEN` is not set.
+You should see a JSON response with `serverInfo.name` = "Meraki Magic MCP - Full API".
 
 **Step 4: Connect Claude Desktop**
 
@@ -513,7 +515,8 @@ Environment variables can be exported in the host shell (used by `docker compose
 |----------|---------|-------------|
 | `MCP_TRANSPORT` | `http` | Transport mode (http, stdio, sse) |
 | `MCP_HOST` | `0.0.0.0` | Bind address inside the container |
-| `MCP_AUTH_TOKEN` | *(unset)* | Bearer token required on every HTTP request; strongly recommended |
+| `MCP_AUTH_TOKEN` | *(required)* | Bearer token required on every HTTP request |
+| `MCP_ALLOW_UNAUTHENTICATED` | `false` | Allows `docker run` without a token. Only for setups where something else controls access |
 | `RESPONSE_CACHE_MAX_AGE_HOURS` | `24` | Maximum age of cached responses in hours. Use `0` to disable age-based cleanup. |
 | `RESPONSE_CACHE_MAX_MB` | `100` | Response file quota in MiB. Use `0` to disable size-based cleanup. |
 | `MCP_PUBLISH_HOST` | `127.0.0.1` | Host interface `docker compose` publishes port 8000 on; set `0.0.0.0` for remote access |
