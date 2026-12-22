@@ -292,6 +292,24 @@ def tool_annotation_hints(tool_name: str) -> dict[str, bool]:
 
 
 ###################
+# CLIENT LISTS
+###################
+
+# Meraki's network clients endpoint omits clients when pages are large and is slow when
+# they are small, and nothing in its response says that clients are missing.
+CLIENTS_PER_PAGE = 25
+CLIENTS_MAX_PAGES = 10
+
+
+def clients_note(per_page: int, max_pages: int) -> str:
+    return (
+        f"This list may be incomplete: Meraki can omit clients, more so with larger pages, and at most "
+        f"{max_pages} pages of {per_page} were read. Do not treat it as an exact count. For better coverage "
+        "use a smaller page size, more pages or a shorter timespan."
+    )
+
+
+###################
 # HTTP TRANSPORT SECURITY
 ###################
 

@@ -13,6 +13,9 @@ from typing import Dict, List, Optional, Any, TypedDict, Union, Callable
 from pydantic import BaseModel, Field
 from meraki_mcp_server import MerakiMCP
 from meraki_mcp_config import (
+    CLIENTS_MAX_PAGES,
+    CLIENTS_PER_PAGE,
+    clients_note,
     HTTP_TRANSPORTS,
     get_auth_token,
     get_meraki_base_url,
@@ -378,23 +381,28 @@ def update_network(network_id: str, update_data: NetworkUpdateSchema) -> str:
 
 # Get clients from Meraki
 @threaded_tool
-def get_clients(network_id: str, timespan: int = 86400, statuses: Optional[str] = None) -> str:
+def get_clients(network_id: str, timespan: int = 86400, statuses: Optional[str] = None, per_page: int = CLIENTS_PER_PAGE, max_pages: int = CLIENTS_MAX_PAGES) -> str:
     """
-    Get a list of clients from a specific Meraki network (auto-paginates).
+    Get clients from a specific Meraki network (auto-paginates). The list may be incomplete.
 
     Args:
         network_id (str): The ID of the Meraki network.
         timespan (int): The timespan in seconds to get clients (default: 24 hours)
         statuses (str): Filter by status - 'Online', 'Offline', or None for all
+        per_page (int): Clients per request (default: 25). Meraki omits more clients with larger
+            pages; smaller ones (minimum 3) find more but are slower and can time out.
+        max_pages (int): Maximum number of requests (default: 10)
 
     Returns:
-        str: JSON-formatted list of clients.
+        str: JSON object with the clients and a note on completeness.
     """
-    kwargs = {"timespan": timespan, "perPage": 1000}
+    per_page = max(3, per_page)
+    max_pages = max(1, max_pages)
+    kwargs = {"timespan": timespan, "perPage": per_page}
     if statuses:
         kwargs["statuses"] = [statuses]
-    clients = dashboard.networks.getNetworkClients(network_id, total_pages='all', **kwargs)
-    return to_json(clients)
+    clients = dashboard.networks.getNetworkClients(network_id, total_pages=max_pages, **kwargs) or []
+    return to_json({"_note": clients_note(per_page, max_pages), "_returned_items": len(clients), "clients": clients})
 
 # Get client details
 @threaded_tool

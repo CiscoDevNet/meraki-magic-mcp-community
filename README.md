@@ -400,7 +400,7 @@ This guide provides a comprehensive overview of the curated network tools availa
 - **`update_network_alerts_settings(network_id, defaultDestinations, alerts)`** - Update network alerts settings
 
 ### Client Management
-- **`get_clients(network_id, timespan)`** - Get a list of clients from a network
+- **`get_clients(network_id, timespan, statuses, per_page, max_pages)`** - Get clients from a network. Meraki can omit clients, so the list may be incomplete
 - **`get_client_details(network_id, client_id)`** - Get details for a specific client
 - **`get_client_usage(network_id, client_id)`** - Get the usage history for a client
 - **`get_client_policy(network_id, client_id)`** - Get the policy for a specific client

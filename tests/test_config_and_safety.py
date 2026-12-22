@@ -1471,11 +1471,52 @@ class DynamicServerCacheTests(unittest.TestCase):
             {"MERAKI_API_KEY": "dummy", "MERAKI_ORG_ID": "1", "ENABLE_FILE_CACHING": "false"}, clear=True
         ), fake_runtime_modules():
             module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_all_pages")
-            asyncio.run(module.getNetworkClients("N_1"))
-            self.assertEqual(module.MAX_PER_PAGE, module.dashboard.calls[-1]["kwargs"]["perPage"])
             asyncio.run(module.getOrganizationDevices())
             asyncio.run(module.getOrganizationNetworks())
-            self.assertEqual(["all"] * 3, [call["kwargs"]["total_pages"] for call in module.dashboard.calls])
+            self.assertEqual(["all"] * 2, [call["kwargs"]["total_pages"] for call in module.dashboard.calls])
+
+    def test_client_lists_use_small_pages_and_say_they_may_be_incomplete(self):
+        import tempfile
+
+        clients = [{"id": f"k{i}", "description": "x" * 50} for i in range(400)]
+        for count, truncated in [(3, False), (400, True)]:
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"MERAKI_API_KEY": "dummy", "RESPONSE_CACHE_DIR": directory}, clear=True
+            ), fake_runtime_modules():
+                seen = []
+
+                def fake(networkId, **kwargs):
+                    seen.append(kwargs)
+                    return clients[:count]
+
+                module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_clients")
+                module.dashboard.networks.getNetworkClients = fake
+                response = json.loads(asyncio.run(module.getNetworkClients("N_1")))
+                self.assertEqual([{"timespan": 86400, "perPage": 25, "total_pages": 10}], seen)
+                self.assertIn("may be incomplete", response["_note"])
+                self.assertEqual(truncated, "_full_response_cached" in response)
+                if not truncated:
+                    self.assertEqual(clients[:count], response["clients"])
+
+                manual = load_script_module("meraki-mcp.py", "test_manual_clients")
+                manual.dashboard.networks.getNetworkClients = fake
+                response = json.loads(manual.get_clients("N_1"))
+                self.assertEqual(seen[0], seen[1])
+                self.assertIn("may be incomplete", response["_note"])
+                self.assertEqual(count, len(response["clients"]))
+
+    def test_client_list_errors_are_passed_through(self):
+        with patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "ENABLE_FILE_CACHING": "false"}, clear=True
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_clients_error")
+
+            def fail(networkId, **kwargs):
+                raise TimeoutError("timed out")
+
+            module.dashboard.networks.getNetworkClients = fail
+            self.assertEqual({"error": "timed out", "type": "TimeoutError"},
+                             json.loads(asyncio.run(module.getNetworkClients("N_1"))))
 
     def test_cached_response_slices_are_bounded(self):
         import tempfile

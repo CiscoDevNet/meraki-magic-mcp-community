@@ -20,8 +20,11 @@ from pathlib import Path
 from meraki_mcp_server import MerakiMCP
 from pydantic import Field
 from meraki_mcp_config import (
+    CLIENTS_MAX_PAGES,
+    CLIENTS_PER_PAGE,
     CONFIRM_DESTRUCTIVE_ACTION_PARAM,
     SDK_SECTIONS,
+    clients_note,
     HTTP_TRANSPORTS,
     get_auth_token,
     get_meraki_base_url,
@@ -669,7 +672,8 @@ async def call_meraki_api_read(
     for its parameters before calling it. Use call_meraki_api for methods that make changes.
 
     Methods with a total_pages parameter return only the first page by default, which can be
-    as few as 10 items. Pass "total_pages": "all" to get everything.
+    as few as 10 items. Pass "total_pages": "all" to read every page. For a network's
+    clients use the getNetworkClients tool, because Meraki omits clients from large pages.
 
     Args:
         section: SDK section (organizations, networks, wireless, switch, appliance, camera, devices, sensor, sm, etc.)
@@ -760,12 +764,31 @@ async def getNetwork(networkId: str) -> str:
     return await call_meraki_method("networks", "getNetwork", networkId=networkId)
 
 @mcp.tool()
-async def getNetworkClients(networkId: str, timespan: int = 86400) -> str:
-    """Get all clients that used the network in the last timespan seconds (default: 1 day)"""
-    return await call_meraki_method(
+async def getNetworkClients(
+    networkId: str, timespan: int = 86400, perPage: int = CLIENTS_PER_PAGE, maxPages: int = CLIENTS_MAX_PAGES
+) -> str:
+    """
+    Get clients that used the network in the last timespan seconds. The list may be incomplete.
+
+    Args:
+        networkId: The ID of the network
+        timespan: Lookback window in seconds (default: 1 day)
+        perPage: Clients per request (default: 25). Meraki omits more clients with larger
+            pages; smaller ones (minimum 3) find more but are slower and can time out.
+        maxPages: Maximum number of requests (default: 10)
+    """
+    perPage = max(3, min(perPage, MAX_PER_PAGE))
+    maxPages = max(1, maxPages)
+    response = json.loads(await call_meraki_method(
         "networks", "getNetworkClients",
-        networkId=networkId, timespan=timespan, perPage=MAX_PER_PAGE, total_pages="all",
-    )
+        networkId=networkId, timespan=timespan, perPage=perPage, total_pages=maxPages,
+    ))
+    note = clients_note(perPage, maxPages)
+    if isinstance(response, list):
+        return to_json({"_note": note, "_returned_items": len(response), "clients": response})
+    if response.get("_response_truncated"):
+        return to_json({"_note": note, **response})
+    return to_json(response)
 
 @mcp.tool()
 async def getNetworkEvents(networkId: str, productType: Optional[str] = None, perPage: int = 100) -> str:
