@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from meraki_mcp_server import MerakiMCP
 from pydantic import Field
+from meraki_sdk_index import MethodSearch, accepted_parameters, search_terms, unknown_parameters_error
 from meraki_mcp_config import (
     CLIENTS_MAX_PAGES,
     CLIENTS_PER_PAGE,
@@ -554,6 +555,12 @@ def _call_meraki_method_internal(section: str, method: str, params: dict, fetch:
         is_read = is_read_only_operation(method)
         is_write = is_write_operation(method)
 
+        # The SDK drops parameters it does not know, which would turn a misspelled setting
+        # into an empty update that looks successful
+        unknown = unknown_parameters_error(method, method_func, params)
+        if unknown and not (READ_ONLY_MODE and is_write):
+            return to_json(unknown)
+
         blocked = guard_write_operation(method, READ_ONLY_MODE, confirm_destructive_action, params)
         if blocked:
             return blocked
@@ -901,6 +908,9 @@ print(
 
 SEARCH_DEFAULT_LIMIT = 50
 SEARCH_MAX_LIMIT = 200
+SEARCH_RELATED_LIMIT = 15  # Related matches are ranked, so the first few are the useful ones
+
+_method_search = MethodSearch(_METHOD_INDEX, lambda section, method: getattr(getattr(dashboard, section), method))
 
 @mcp.tool()
 async def list_all_methods(section: Optional[str] = None) -> str:
@@ -939,11 +949,12 @@ async def list_all_methods(section: Optional[str] = None) -> str:
 @mcp.tool()
 async def search_methods(keyword: str, section: Optional[str] = None, limit: int = SEARCH_DEFAULT_LIMIT) -> str:
     """
-    Search for Meraki API methods by keyword
+    Search for Meraki API methods by keyword or everyday phrase
 
     Args:
-        keyword: One or more search terms; a method must contain all of them
-            (e.g., 'firewall', 'ssid', 'wireless ssid', 'update switch port')
+        keyword: Search terms (e.g., 'firewall', 'update switch port') or a short phrase
+            (e.g., 'wifi password', 'offline devices'). Methods whose name contains every
+            term are returned; if there are none, the closest related methods, best first.
         section: Optional section to search within (e.g., 'wireless', 'appliance')
         limit: Maximum number of matches to return (default: 50, max: 200)
     """
@@ -953,7 +964,7 @@ async def search_methods(keyword: str, section: Optional[str] = None, limit: int
             "available_sections": list(_METHOD_INDEX.keys())
         })
 
-    terms = keyword.lower().split()
+    terms = search_terms(keyword)
     if not terms:
         return to_json({
             "error": "keyword must not be empty",
@@ -974,13 +985,26 @@ async def search_methods(keyword: str, section: Optional[str] = None, limit: int
             results[section_name] = shown
             returned += len(shown)
 
+    related = [] if total_matches else _method_search.related(keyword, section)
+    if related:
+        total_matches = len(related)
+        for section_name, method in related[:min(limit, SEARCH_RELATED_LIMIT)]:
+            results.setdefault(section_name, []).append(method)
+            returned += 1
+
     response = {
         "keyword": keyword,
         "results": results,
         "total_matches": total_matches,
         "usage": "Use call_meraki_api(section='...', method='...', parameters={...})"
     }
-    if total_matches > returned:
+    if related:
+        response["_related"] = True
+        response["_hint"] = (
+            f"No method name contains every term. Showing the {returned} closest of {total_matches} related "
+            "methods, best first; check them with get_method_info"
+        )
+    elif total_matches > returned:
         response["_truncated"] = True
         response["_returned"] = returned
         response["_hint"] = (
@@ -1007,7 +1031,7 @@ async def get_method_info(section: str, method: str) -> str:
 
         params = {}
         for param_name, param in sig.parameters.items():
-            if param_name == 'self':
+            if param_name == 'self' or param.kind is inspect.Parameter.VAR_KEYWORD:
                 continue
             params[param_name] = {
                 "required": param.default == inspect.Parameter.empty,
@@ -1018,6 +1042,9 @@ async def get_method_info(section: str, method: str) -> str:
             "section": section,
             "method": method,
             "parameters": params,
+            "optional_parameters": [
+                name for name in accepted_parameters(method_func) or [] if name not in params
+            ],
             "docstring": inspect.getdoc(method_func),
             "usage_example": f'call_meraki_api(section="{section}", method="{method}", parameters={{...}})'
         })
