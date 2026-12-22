@@ -535,7 +535,7 @@ def _call_meraki_method_internal(section: str, method: str, params: dict) -> str
         is_read = is_read_only_operation(method)
         is_write = is_write_operation(method)
 
-        blocked = guard_write_operation(method, READ_ONLY_MODE, confirm_destructive_action)
+        blocked = guard_write_operation(method, READ_ONLY_MODE, confirm_destructive_action, params)
         if blocked:
             return blocked
 
@@ -646,6 +646,39 @@ async def call_meraki_method(section: str, method: str, **params) -> str:
     return await to_async(_call_meraki_method_internal)(section, method, params)
 
 @mcp.tool()
+async def call_meraki_api_read(
+    section: str,
+    method: str,
+    parameters: Dict[str, Any] = Field(
+        default_factory=dict,
+        json_schema_extra={
+            'type': 'object',
+            'properties': {},
+            'additionalProperties': True
+        }
+    )
+) -> str:
+    """
+    Call any read-only (get*/list*) Meraki API method. Use this for every read; it can never change anything.
+
+    Use search_methods(keyword=...) to find a method and get_method_info(section, method)
+    for its parameters before calling it. Use call_meraki_api for methods that make changes.
+
+    Args:
+        section: SDK section (organizations, networks, wireless, switch, appliance, camera, devices, sensor, sm, etc.)
+        method: Method name starting with get or list (e.g., getOrganizationAdmins, getDeviceLldpCdp)
+        parameters: Dict of the method's arguments (e.g., {"networkId": "L_123"}). All method
+            arguments, including path IDs such as serial or networkId, go inside this object.
+    """
+    if not is_read_only_operation(method):
+        return to_json({
+            "error": "call_meraki_api_read only runs get*/list* methods",
+            "method": method,
+            "hint": "Use call_meraki_api for methods that make changes"
+        })
+    return await to_async(_call_meraki_method_internal)(section, method, parameters)
+
+@mcp.tool()
 async def call_meraki_api(
     section: str,
     method: str,
@@ -659,7 +692,8 @@ async def call_meraki_api(
     )
 ) -> str:
     """
-    Call any Meraki API method - provides access to the full Meraki Dashboard API
+    Call any Meraki API method - provides access to the full Meraki Dashboard API.
+    Use this for changes; prefer call_meraki_api_read for get*/list* methods.
 
     Use search_methods(keyword=...) to find a method and get_method_info(section, method)
     for its parameters before calling it.
@@ -798,7 +832,7 @@ _METHOD_INDEX = _build_method_index()
 TOTAL_METHODS = sum(len(methods) for methods in _METHOD_INDEX.values())
 
 print(
-    f"Registered hybrid MCP: 12 common tools + call_meraki_api for full API access ({TOTAL_METHODS} methods)",
+    f"Registered hybrid MCP: 12 common tools + call_meraki_api_read/call_meraki_api for full API access ({TOTAL_METHODS} methods)",
     file=sys.stderr,
 )
 
@@ -955,11 +989,12 @@ async def get_mcp_config() -> str:
     """Get MCP configuration"""
     return to_json({
         "mode": "hybrid",
-        "description": "12 pre-registered tools + call_meraki_api for full API access",
+        "description": "12 pre-registered tools + call_meraki_api_read/call_meraki_api for full API access",
         "pre_registered_tools": ["getOrganizations", "getOrganizationAdmins", "getOrganizationNetworks",
                                   "getOrganizationDevices", "getNetwork", "getNetworkClients",
                                   "getNetworkEvents", "getNetworkDevices", "getDevice",
                                   "getNetworkWirelessSsids", "getDeviceSwitchPorts", "updateDeviceSwitchPort"],
+        "read_caller": "call_meraki_api_read - every get*/list* method in the exposed SDK sections",
         "generic_caller": "call_meraki_api - access every method in the exposed SDK sections",
         "total_available_methods": TOTAL_METHODS,
         "read_only_mode": READ_ONLY_MODE,

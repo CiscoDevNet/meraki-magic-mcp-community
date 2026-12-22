@@ -5,8 +5,8 @@ description = "MCP server for the Cisco Meraki Dashboard API, built on the Merak
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "fastmcp>=3.4.4,<4",
-    "mcp[cli]>=1.28.1,<2",
+    "fastmcp>=3.4.10,<4",
+    "mcp[cli]>=1.30.0,<2",
     "meraki>=4.7",
     "uvicorn>=0.51.0",
 ]

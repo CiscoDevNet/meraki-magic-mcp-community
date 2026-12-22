@@ -66,7 +66,7 @@ call_meraki_api(
 
 ## Safety and Region Configuration
 
-The server starts in read-only mode by default. Set `READ_ONLY_MODE=false` only when you intend to run write operations; every method that is not a `get*`/`list*` read is treated as a write. Destructive calls (`delete*`, `remove*`, `release*`, `wipe*`, `unenroll*`, `uninstall*`, `revoke*`, `detach*`, and bulk `*Delete` methods) also require `confirm_destructive_action=true` in `parameters`.
+The server starts in read-only mode by default. Set `READ_ONLY_MODE=false` only when you intend to run write operations; every method that is not a `get*`/`list*` read is treated as a write. Destructive calls (`delete*`, `remove*`, `release*`, `wipe*`, `unenroll*`, `uninstall*`, `revoke*`, `detach*`; disruptive ones such as `reboot*`, `split*`, `move*` and `cycle*`; bulk `*Delete` methods; and action batches that contain any of these) also require `confirm_destructive_action=true` in `parameters`.
 
 Set these variables in the MCP client `env` block or process environment to select a region and caller identifier:
 
@@ -135,15 +135,16 @@ python meraki-mcp-dynamic.py
 # Server at http://<host>:8000/mcp
 ```
 
-Always set `MCP_AUTH_TOKEN` when binding to `0.0.0.0`; the server warns at startup if it is missing. Use a TLS reverse proxy across a network.
+The server refuses to start on `0.0.0.0` without `MCP_AUTH_TOKEN`. Use a TLS reverse proxy across a network.
 
 ### Option 3: Docker
 
 ```bash
 export MERAKI_API_KEY="your_api_key_here"
 export MERAKI_ORG_ID="your_org_id_here"
+export MCP_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 docker compose up -d
-# Server at http://localhost:8000/mcp (host loopback only; set MCP_PUBLISH_HOST=0.0.0.0 and MCP_AUTH_TOKEN for remote access)
+# Server at http://localhost:8000/mcp (host loopback only; set MCP_PUBLISH_HOST=0.0.0.0 for remote access)
 ```
 
 Connect Claude Desktop to HTTP/Docker servers using mcp-remote:

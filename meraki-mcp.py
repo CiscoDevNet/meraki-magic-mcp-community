@@ -90,8 +90,8 @@ def _build_kwargs(**params) -> dict:
     """Return only non-None keyword arguments. Correctly handles False and 0."""
     return {k: v for k, v in params.items() if v is not None}
 
-def _guard_write(method_name: str, confirm_destructive_action: bool = False) -> str | None:
-    return guard_write_operation(method_name, READ_ONLY_MODE, confirm_destructive_action)
+def _guard_write(method_name: str, confirm_destructive_action: bool = False, params: Optional[dict] = None) -> str | None:
+    return guard_write_operation(method_name, READ_ONLY_MODE, confirm_destructive_action, params)
 
 def _organization_id_for_device(serial: str, org_id: Optional[str] = None) -> str:
     """Return the given or configured organization ID, else look it up from the device's network."""
@@ -215,11 +215,10 @@ class VpnSiteToSiteSchema(BaseModel):
 
 # Content Filtering Schema
 class ContentFilteringSchema(BaseModel):
-    allowedUrls: Optional[List[str]] = Field(None, description="List of allowed URLs")
-    blockedUrls: Optional[List[str]] = Field(None, description="List of blocked URLs")
-    blockedUrlPatterns: Optional[List[str]] = Field(None, description="List of blocked URL patterns")
-    youtubeRestrictedForTeenagers: Optional[bool] = Field(None, description="Restrict YouTube for teenagers")
-    youtubeRestrictedForMature: Optional[bool] = Field(None, description="Restrict YouTube for mature content")
+    allowedUrlPatterns: Optional[List[str]] = Field(None, description="URL patterns to allow")
+    blockedUrlPatterns: Optional[List[str]] = Field(None, description="URL patterns to block")
+    blockedUrlCategories: Optional[List[str]] = Field(None, description="IDs of URL categories to block")
+    urlCategoryListSize: Optional[str] = Field(None, description="'topSites' or 'fullList'")
 
 # Traffic Shaping Schema
 class TrafficShapingSchema(BaseModel):
@@ -509,9 +508,9 @@ def remove_device(network_id: str, serial: str, confirm_destructive_action: bool
 
 # Reboot device
 @threaded_tool
-def reboot_device(serial: str) -> str:
+def reboot_device(serial: str, confirm_destructive_action: bool = False) -> str:
     """Reboot a device"""
-    blocked = _guard_write("rebootDevice")
+    blocked = _guard_write("rebootDevice", confirm_destructive_action)
     if blocked:
         return blocked
     result = dashboard.devices.rebootDevice(serial)
@@ -926,9 +925,9 @@ def get_switch_port_statuses(serial: str) -> str:
 
 # Cycle switch ports
 @threaded_tool
-def cycle_switch_ports(serial: str, ports: list[str]) -> str:
+def cycle_switch_ports(serial: str, ports: list[str], confirm_destructive_action: bool = False) -> str:
     """Cycle (restart) switch ports"""
-    blocked = _guard_write("cycleDeviceSwitchPorts")
+    blocked = _guard_write("cycleDeviceSwitchPorts", confirm_destructive_action)
     if blocked:
         return blocked
     result = dashboard.switch.cycleDeviceSwitchPorts(serial, ports)
@@ -1010,23 +1009,35 @@ def get_appliance_content_filtering(network_id: str) -> str:
 
 # Update appliance content filtering
 @threaded_tool
-def update_appliance_content_filtering(network_id: str, allowed_urls: Optional[list[str]] = None, blocked_urls: Optional[list[str]] = None, blocked_url_patterns: Optional[list[str]] = None, youtube_restricted_for_teenagers: Optional[bool] = None, youtube_restricted_for_mature: Optional[bool] = None) -> str:
-    """Update appliance content filtering settings"""
+def update_appliance_content_filtering(network_id: str, allowed_url_patterns: Optional[list[str]] = None, blocked_url_patterns: Optional[list[str]] = None, blocked_url_categories: Optional[list[str]] = None, url_category_list_size: Optional[str] = None) -> str:
+    """
+    Update appliance content filtering settings
+
+    Each list replaces the current one, so include the existing entries you want to keep
+    (see get_appliance_content_filtering). An empty list clears it; omitted settings stay as they are.
+
+    Args:
+        network_id: The ID of the network
+        allowed_url_patterns: URL patterns to allow (e.g., ["example.com"])
+        blocked_url_patterns: URL patterns to block (e.g., ["example.org"])
+        blocked_url_categories: IDs of the URL categories to block
+        url_category_list_size: 'topSites' or 'fullList'
+    """
     blocked = _guard_write("updateNetworkApplianceContentFiltering")
     if blocked:
         return blocked
-    kwargs = {}
-    if allowed_urls:
-        kwargs['allowedUrls'] = allowed_urls
-    if blocked_urls:
-        kwargs['blockedUrls'] = blocked_urls
-    if blocked_url_patterns:
-        kwargs['blockedUrlPatterns'] = blocked_url_patterns
-    if youtube_restricted_for_teenagers is not None:
-        kwargs['youtubeRestrictedForTeenagers'] = youtube_restricted_for_teenagers
-    if youtube_restricted_for_mature is not None:
-        kwargs['youtubeRestrictedForMature'] = youtube_restricted_for_mature
-    
+    kwargs = _build_kwargs(
+        allowedUrlPatterns=allowed_url_patterns,
+        blockedUrlPatterns=blocked_url_patterns,
+        blockedUrlCategories=blocked_url_categories,
+        urlCategoryListSize=url_category_list_size,
+    )
+    if not kwargs:
+        return to_json({
+            "error": "Nothing to update",
+            "hint": "Pass at least one of allowed_url_patterns, blocked_url_patterns, blocked_url_categories, url_category_list_size",
+        })
+
     result = dashboard.appliance.updateNetworkApplianceContentFiltering(network_id, **kwargs)
     return to_json(result)
 
@@ -1128,9 +1139,14 @@ def update_camera_sense(serial: str, sense_enabled: Optional[bool] = None, mqtt_
 
 # Create action batch
 @threaded_tool
-def create_action_batch(org_id: str, actions: list[dict], confirmed: bool = True, synchronous: bool = False) -> str:
-    """Create an action batch for bulk operations"""
-    blocked = _guard_write("createOrganizationActionBatch")
+def create_action_batch(org_id: str, actions: list[dict], confirmed: bool = True, synchronous: bool = False, confirm_destructive_action: bool = False) -> str:
+    """
+    Create an action batch for bulk operations
+
+    Batches with an operation that deletes, removes or disrupts something (e.g. "destroy")
+    need confirm_destructive_action=true, which is separate from Meraki's own `confirmed` flag.
+    """
+    blocked = _guard_write("createOrganizationActionBatch", confirm_destructive_action, {"actions": actions})
     if blocked:
         return blocked
     organization_id = org_id or MERAKI_ORG_ID

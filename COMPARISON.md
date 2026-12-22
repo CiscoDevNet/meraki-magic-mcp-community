@@ -6,7 +6,7 @@ This project ships two MCP servers:
 
 | Feature | Manual (`meraki-mcp.py`) | Dynamic (`meraki-mcp-dynamic.py`) |
 |---------|--------------------------|-----------------------------------|
-| **MCP tools** | 83 hand-written tools | 22 tools: 12 common operations, `call_meraki_api`, and discovery/cache helpers |
+| **MCP tools** | 83 hand-written tools | 23 tools: 12 common operations, `call_meraki_api_read`, `call_meraki_api`, and discovery/cache helpers |
 | **API coverage** | The endpoints those 83 tools wrap | Every method in the Meraki Python SDK (more than 1,000 as of SDK 4.7) |
 | **Type safety** | Pydantic schemas for complex updates | Generic `parameters` object, checked by the SDK |
 | **Documentation** | Hand-written descriptions | SDK docstrings via `get_method_info` |
@@ -41,8 +41,8 @@ The full list with arguments is in [README.md](README.md#manual-mcp-tools-refere
 **Pre-registered tools (12)**
 `getOrganizations`, `getOrganizationAdmins`, `getOrganizationNetworks`, `getOrganizationDevices`, `getNetwork`, `getNetworkClients`, `getNetworkEvents`, `getNetworkDevices`, `getDevice`, `getNetworkWirelessSsids`, `getDeviceSwitchPorts`, `updateDeviceSwitchPort`
 
-**Generic caller (1)**
-`call_meraki_api(section, method, parameters)` reaches every method in these SDK sections:
+**Generic callers (2)**
+`call_meraki_api_read(section, method, parameters)` runs only `get*`/`list*` methods. `call_meraki_api(section, method, parameters)` reaches every method in these SDK sections:
 
 | Section | Methods (SDK 4.7) |
 |---------|-------------------|

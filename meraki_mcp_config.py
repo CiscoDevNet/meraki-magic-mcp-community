@@ -5,7 +5,7 @@
 import hmac
 import json
 import os
-from typing import Any, Callable, MutableMapping
+from typing import Any, Callable, Mapping, MutableMapping
 
 
 DEFAULT_MERAKI_BASE_URL = "https://api.meraki.com/api/v1"
@@ -101,6 +101,8 @@ WRITE_PREFIXES = (
     "vmx",
     "wipe",
 )
+# Operations that need explicit confirmation: they delete data, take devices or
+# networks out of service, or move them somewhere else.
 DESTRUCTIVE_PREFIXES = (
     "delete",
     "remove",
@@ -110,10 +112,35 @@ DESTRUCTIVE_PREFIXES = (
     "uninstall",
     "revoke",
     "detach",
+    "cycle",
+    "disable",
+    "disconnect",
+    "move",
+    "reboot",
+    "shutdown",
+    "split",
+    "swap",
+    "unbind",
 )
-# Bulk endpoints put the verb last, e.g. bulkOrganizationNetworksGroup...Delete
-# and create...AssignmentsBulkDelete.
-DESTRUCTIVE_SUFFIXES = ("Delete",)
+# Some endpoints put the verb last, e.g. bulkOrganizationNetworksGroup...Delete,
+# create...AssignmentsBulkDelete and createNetworkApplianceDevicesRedundancySwap.
+DESTRUCTIVE_SUFFIXES = ("Delete", "Swap")
+# Methods whose verb is harmless elsewhere: this one returns a new API key in plain text.
+DESTRUCTIVE_METHODS = ("generateAdministeredIdentitiesMeApiKeys",)
+
+# An action batch wraps other operations, so it needs confirmation when any action
+# does. Operations outside this list (destroy, remove, unbind, split, ...) need it.
+ACTION_BATCH_CREATE_METHOD = "createOrganizationActionBatch"
+SAFE_BATCH_OPERATIONS = (
+    "create",
+    "update",
+    "claim",
+    "bind",
+    "assign",
+    "bulk_create",
+    "batch_create",
+    "batch_update",
+)
 
 _TRUE_VALUES = {"1", "true", "yes", "y", "on"}
 _FALSE_VALUES = {"0", "false", "no", "n", "off"}
@@ -180,9 +207,24 @@ def is_destructive_operation(method_name: str) -> bool:
     if is_read_only_operation(method_name):
         return False
     normalized = method_name.lower()
-    return any(normalized.startswith(prefix) for prefix in DESTRUCTIVE_PREFIXES) or method_name.endswith(
-        DESTRUCTIVE_SUFFIXES
+    return (
+        any(normalized.startswith(prefix) for prefix in DESTRUCTIVE_PREFIXES)
+        or method_name.endswith(DESTRUCTIVE_SUFFIXES)
+        or method_name in DESTRUCTIVE_METHODS
     )
+
+
+def unsafe_batch_actions(actions: Any) -> list[str]:
+    """Describe the actions of a batch that need confirmation (fails closed on unknown input)."""
+    if not isinstance(actions, list):
+        return ["unrecognized actions value"]
+    unsafe = []
+    for action in actions:
+        operation = action.get("operation") if isinstance(action, Mapping) else None
+        if operation not in SAFE_BATCH_OPERATIONS:
+            resource = action.get("resource") if isinstance(action, Mapping) else None
+            unsafe.append(f"{operation} {resource}")
+    return unsafe
 
 
 def pop_destructive_confirmation(params: MutableMapping[str, Any]) -> bool:
@@ -198,26 +240,55 @@ def write_blocked_payload(method_name: str) -> dict[str, Any]:
     }
 
 
-def destructive_confirmation_required_payload(method_name: str) -> dict[str, Any]:
-    return {
+def destructive_confirmation_required_payload(
+    method_name: str, batch_actions: list[str] | None = None
+) -> dict[str, Any]:
+    payload = {
         "error": "Destructive operation requires explicit confirmation",
         "method": method_name,
         "confirmation_required": True,
         "confirmation_parameter": CONFIRM_DESTRUCTIVE_ACTION_PARAM,
-        "hint": f"Set {CONFIRM_DESTRUCTIVE_ACTION_PARAM}=true for this call after verifying the target",
+        "hint": (
+            "Do not confirm this yourself. Tell the user exactly what will change and on which target, "
+            f"and only after they approve repeat the call with {CONFIRM_DESTRUCTIVE_ACTION_PARAM}=true"
+        ),
     }
+    if batch_actions:
+        payload["actions_requiring_confirmation"] = batch_actions[:20]
+        payload["actions_requiring_confirmation_count"] = len(batch_actions)
+    return payload
 
 
 def guard_write_operation(
     method_name: str,
     read_only_mode: bool,
     confirm_destructive_action: Any = False,
+    params: Mapping[str, Any] | None = None,
 ) -> str | None:
     if read_only_mode and is_write_operation(method_name):
         return to_json(write_blocked_payload(method_name))
-    if is_destructive_operation(method_name) and not parse_bool(confirm_destructive_action, default=False):
-        return to_json(destructive_confirmation_required_payload(method_name))
+    batch_actions = (
+        unsafe_batch_actions((params or {}).get("actions"))
+        if method_name == ACTION_BATCH_CREATE_METHOD
+        else []
+    )
+    needs_confirmation = bool(batch_actions) or is_destructive_operation(method_name)
+    if needs_confirmation and not parse_bool(confirm_destructive_action, default=False):
+        return to_json(destructive_confirmation_required_payload(method_name, batch_actions))
     return None
+
+
+# Tools that never change anything but whose names do not start with a read prefix.
+READ_ONLY_TOOLS = ("call_meraki_api_read", "search_methods", "cache_stats")
+
+
+def tool_annotation_hints(tool_name: str) -> dict[str, bool]:
+    """MCP hints that let clients ask the user before a tool that can change something.
+
+    Fails closed: a tool counts as destructive unless it is known to only read.
+    """
+    read_only = tool_name in READ_ONLY_TOOLS or is_read_only_operation(tool_name)
+    return {"readOnlyHint": read_only, "destructiveHint": not read_only}
 
 
 ###################
@@ -225,6 +296,7 @@ def guard_write_operation(
 ###################
 
 MCP_AUTH_TOKEN_ENV = "MCP_AUTH_TOKEN"
+ALLOW_UNAUTHENTICATED_ENV = "MCP_ALLOW_UNAUTHENTICATED"
 HTTP_TRANSPORTS = ("http", "streamable-http", "sse")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 MIN_AUTH_TOKEN_LENGTH = 32
@@ -286,6 +358,22 @@ class BearerTokenMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
+def missing_auth_error(host: str, token: str | None) -> str | None:
+    """Return why the HTTP transport must not start, or None when it may.
+
+    Without a token, a server on a non-loopback address is open to anyone who can reach
+    the port. That includes websites open in a browser on the same machine (DNS
+    rebinding), because the MCP SDK only validates the Host header on loopback binds.
+    """
+    if token is not None or host in LOOPBACK_HOSTS or env_bool(ALLOW_UNAUTHENTICATED_ENV):
+        return None
+    return (
+        f"FATAL: refusing to serve HTTP on {host} without authentication. Set {MCP_AUTH_TOKEN_ENV}, e.g. to the "
+        "output of: python -c \"import secrets; print(secrets.token_urlsafe(32))\". Or bind MCP_HOST to 127.0.0.1. "
+        f"Set {ALLOW_UNAUTHENTICATED_ENV}=true only if something else controls access to the port."
+    )
+
+
 def http_security_warnings(host: str, token: str | None) -> list[str]:
     """Return warnings about an HTTP deployment's exposure, for printing at startup."""
     warnings = []
@@ -293,8 +381,7 @@ def http_security_warnings(host: str, token: str | None) -> list[str]:
         warnings.append(
             f"WARNING: HTTP transport is bound to {host} without authentication. Anyone who can "
             f"reach this port can use the server with your Meraki API key. Set {MCP_AUTH_TOKEN_ENV} "
-            "to require a bearer token, or bind MCP_HOST to 127.0.0.1. (In Docker, the default "
-            "docker-compose.yml publishes the port on the host's loopback interface only.)"
+            "to require a bearer token, or bind MCP_HOST to 127.0.0.1."
         )
     if token is not None and len(token) < MIN_AUTH_TOKEN_LENGTH:
         warnings.append(

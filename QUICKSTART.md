@@ -7,6 +7,7 @@ This guide gets the dynamic server (`meraki-mcp-dynamic.py`) running in Claude D
 The dynamic server does not register one MCP tool per Meraki endpoint. It exposes a small set of tools:
 
 - **12 pre-registered tools** for the most common operations, such as `getOrganizations`, `getOrganizationNetworks`, `getNetworkClients` and `getDeviceSwitchPorts`
+- **`call_meraki_api_read`**, a generic caller that can only run `get*`/`list*` methods, so it is safe to always allow in your MCP client
 - **`call_meraki_api`**, a generic caller that reaches every method in the Meraki Python SDK (more than 1,000 as of SDK 4.7)
 - **Discovery tools** (`list_all_methods`, `search_methods`, `get_method_info`) to find methods and their parameters
 - **Cache and configuration tools** (`get_mcp_config`, `cache_stats`, `cache_clear`, `get_cached_response`, `list_cached_responses`, `clear_cached_files`)
@@ -167,13 +168,15 @@ The server defaults to `READ_ONLY_MODE=true`. In that mode only `get*` and `list
 - The discovery, cache and configuration tools
 
 ### Use with caution (needs `READ_ONLY_MODE=false`)
-- `create*`, `update*`, `claim*`, `reboot*`, `bulk*`, `batch*` and every other non-read method
+- `create*`, `update*`, `claim*`, `bulk*`, `batch*` and every other non-read method
 
 ### Requires explicit confirmation
 Destructive methods also need `confirm_destructive_action=true` inside `parameters`, after read-only mode has been disabled:
 - `delete*`, `remove*`, `release*`
 - `wipe*`, `unenroll*`, `uninstall*`, `revoke*`, `detach*`
+- `reboot*`, `shutdown*`, `cycle*`, `split*`, `unbind*`, `disconnect*`, `disable*`, `move*`, `swap*`
 - Bulk methods ending in `Delete`
+- Action batches that contain any operation like these (for example `destroy`)
 
 ## Common use cases
 

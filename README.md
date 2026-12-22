@@ -100,7 +100,7 @@ Optional tuning: `ENABLE_CACHING`, `CACHE_TTL_SECONDS`, `CACHE_MAX_ITEMS`, `ENAB
 
 Get your API key from: **Meraki Dashboard → Organization → Settings → Dashboard API access**
 
-`READ_ONLY_MODE` defaults to `true` to block every operation that is not a `get*`/`list*` read. Set `READ_ONLY_MODE=false` only when you intend to make changes. Destructive calls (delete, remove, release, wipe, unenroll, uninstall, revoke, detach) also require `confirm_destructive_action=true`.
+`READ_ONLY_MODE` defaults to `true` to block every operation that is not a `get*`/`list*` read. Set `READ_ONLY_MODE=false` only when you intend to make changes. Destructive calls (delete, remove, release, wipe, revoke and similar), disruptive calls (reboot, split, move, cycle ports and similar) and action batches that contain them also require `confirm_destructive_action=true`. The AI model sets that flag, so also keep tool approval prompts on in your MCP client: tools are annotated as read-only or destructive to support this.
 
 Use `MERAKI_BASE_URL` to point the MCP server at another Meraki region or compatible Dashboard API base URI.
 
@@ -229,7 +229,7 @@ python meraki-mcp-dynamic.py
 # Server available at http://127.0.0.1:8000/mcp
 ```
 
-With `MCP_AUTH_TOKEN` set, every request must send `Authorization: Bearer <token>`. HTTP mode exposes every tool with your Meraki API key, so always set a token when other machines can reach the port, and use a TLS reverse proxy across a network.
+With `MCP_AUTH_TOKEN` set, every request must send `Authorization: Bearer <token>`. HTTP mode exposes every tool with your Meraki API key, so the server refuses to start on a non-loopback address without a token. Also use a TLS reverse proxy across a network.
 
 Connect Claude Desktop to an HTTP server using [mcp-remote](https://www.npmjs.com/package/mcp-remote) (requires Node.js):
 
@@ -257,11 +257,12 @@ The fastest way to deploy remotely:
 ```bash
 export MERAKI_API_KEY="your_api_key_here"
 export MERAKI_ORG_ID="your_org_id_here"
+export MCP_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 docker compose up -d
 # Server available at http://localhost:8000/mcp (published on the host's loopback interface only)
 ```
 
-The container runs as an unprivileged user. To accept connections from other machines, set `MCP_PUBLISH_HOST=0.0.0.0` and `MCP_AUTH_TOKEN` before `docker compose up -d`.
+The container runs as an unprivileged user and requires `MCP_AUTH_TOKEN`; clients send it as `Authorization: Bearer <token>`. To accept connections from other machines, also set `MCP_PUBLISH_HOST=0.0.0.0` before `docker compose up -d`.
 
 **📖 Full HTTP & Docker instructions: [INSTALL.md](INSTALL.md#http-transport-mode)**
 
@@ -423,7 +424,7 @@ This guide provides a comprehensive overview of the curated network tools availa
 - **`update_device(serial, device_settings)`** - Update a device in the Meraki organization
 - **`claim_devices(network_id, serials)`** - Claim one or more devices into a Meraki network
 - **`remove_device(network_id, serial, confirm_destructive_action)`** - Remove a device from its network
-- **`reboot_device(serial)`** - Reboot a device
+- **`reboot_device(serial, confirm_destructive_action)`** - Reboot a device
 
 ### Device Monitoring
 - **`get_device_clients(serial, timespan)`** - Get clients connected to a specific device
@@ -471,7 +472,7 @@ This guide provides a comprehensive overview of the curated network tools availa
 
 ### Advanced Switch Management
 - **`get_switch_port_statuses(serial)`** - Get switch port statuses
-- **`cycle_switch_ports(serial, ports)`** - Cycle (restart) switch ports
+- **`cycle_switch_ports(serial, ports, confirm_destructive_action)`** - Cycle (restart) switch ports
 - **`get_switch_access_control_lists(network_id)`** - Get switch access control lists
 - **`update_switch_access_control_lists(network_id, rules)`** - Update switch access control lists
 - **`get_switch_qos_rules(network_id)`** - Get switch QoS rules
@@ -491,7 +492,7 @@ This guide provides a comprehensive overview of the curated network tools availa
 - **`get_appliance_vpn_site_to_site(network_id)`** - Get appliance VPN site-to-site configuration
 - **`update_appliance_vpn_site_to_site(network_id, mode, hubs, subnets)`** - Update appliance VPN site-to-site configuration
 - **`get_appliance_content_filtering(network_id)`** - Get appliance content filtering settings
-- **`update_appliance_content_filtering(network_id, **kwargs)`** - Update appliance content filtering settings
+- **`update_appliance_content_filtering(network_id, allowed_url_patterns, blocked_url_patterns, blocked_url_categories, url_category_list_size)`** - Update appliance content filtering settings
 - **`get_appliance_security_events(network_id, timespan)`** - Get appliance security events
 - **`get_appliance_traffic_shaping(network_id)`** - Get appliance traffic shaping settings
 - **`update_appliance_traffic_shaping(network_id, global_bandwidth_limits)`** - Update appliance traffic shaping settings
@@ -517,7 +518,7 @@ This guide provides a comprehensive overview of the curated network tools availa
 ## Network Automation Tools
 
 ### Action Batches
-- **`create_action_batch(org_id, actions, confirmed, synchronous)`** - Create an action batch for bulk operations
+- **`create_action_batch(org_id, actions, confirmed, synchronous, confirm_destructive_action)`** - Create an action batch for bulk operations
 - **`get_action_batch_status(org_id, batch_id)`** - Get action batch status
 - **`get_action_batches(org_id)`** - Get all action batches for an organization
 
