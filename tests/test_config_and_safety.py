@@ -1490,7 +1490,7 @@ class DynamicServerCacheTests(unittest.TestCase):
                     return clients[:count]
 
                 module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_clients")
-                module.dashboard.networks.getNetworkClients = fake
+                module.clients_dashboard.networks.getNetworkClients = fake
                 response = json.loads(asyncio.run(module.getNetworkClients("N_1")))
                 self.assertEqual([{"timespan": 86400, "perPage": 25, "total_pages": 10}], seen)
                 self.assertIn("may be incomplete", response["_note"])
@@ -1499,11 +1499,83 @@ class DynamicServerCacheTests(unittest.TestCase):
                     self.assertEqual(clients[:count], response["clients"])
 
                 manual = load_script_module("meraki-mcp.py", "test_manual_clients")
-                manual.dashboard.networks.getNetworkClients = fake
+                manual.clients_dashboard.networks.getNetworkClients = fake
                 response = json.loads(manual.get_clients("N_1"))
                 self.assertEqual(seen[0], seen[1])
                 self.assertIn("may be incomplete", response["_note"])
                 self.assertEqual(count, len(response["clients"]))
+
+    def _stalling_clients(self, statuses, calls):
+        """The real SDK method, answering each request with the next entry: clients or an HTTP error."""
+        import httpx
+        import meraki
+
+        def respond(request):
+            calls.append(dict(request.url.params))
+            answer = statuses[len(calls) - 1]
+            if isinstance(answer, int):
+                return httpx.Response(answer, json={"errors": ["failed"]})
+            link = f'<{request.url.copy_set_param("startingAfter", len(calls))}>; rel="next"'
+            return httpx.Response(200, json=[{"id": i} for i in answer], headers={"Link": link})
+
+        sdk = meraki.DashboardAPI(api_key="dummy", suppress_logging=True, smart_flow_enabled=False,
+                                  **config.CLIENTS_SDK_OPTIONS)
+        headers = sdk._session._client.headers
+        sdk._session._client = httpx.Client(transport=httpx.MockTransport(respond), headers=headers)
+        sdk._session._sleep = lambda seconds: None
+        return sdk.networks.getNetworkClients
+
+    def test_failed_client_page_keeps_earlier_pages_and_falls_back(self):
+        import meraki
+
+        def fetch(statuses):
+            calls = []
+            clients = config.fetch_network_clients(
+                self._stalling_clients(statuses, calls), "N_1", perPage=25, total_pages=3, statuses=["Online"])
+            return [c["id"] for c in clients], clients.page_failed, calls
+
+        ids, failed, calls = fetch([["a", "b"], ["c"], ["d"]])
+        self.assertEqual((["a", "b", "c", "d"], False, 3), (ids, failed, len(calls)))
+
+        ids, failed, calls = fetch([["a", "b"], 504, ["b", "z"]])
+        self.assertEqual((["a", "b", "z"], True, 3), (ids, failed, len(calls)))
+        self.assertEqual("100", calls[2]["perPage"])
+        self.assertNotIn("startingAfter", calls[2])
+        self.assertEqual("Online", calls[2]["statuses[]"])
+
+        self.assertEqual((["a"], True), fetch([["a"], 504, 504])[:2])
+        self.assertEqual((["z"], True), fetch([504, ["z"]])[:2])
+        for statuses in [[504, 504], [404]]:
+            with self.subTest(statuses=statuses), self.assertRaises(meraki.exceptions.APIError):
+                fetch(statuses)
+
+    def test_partial_client_lists_are_marked_and_not_cached(self):
+        with patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "ENABLE_FILE_CACHING": "false"}, clear=True
+        ), fake_runtime_modules():
+            dynamic = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_clients_partial")
+            manual = load_script_module("meraki-mcp.py", "test_manual_clients_partial")
+            api_error = sys.modules["meraki"].exceptions.APIError
+
+            def stalls(networkId, perPage, **kwargs):
+                yield {"id": "a"}
+                if perPage == 25:
+                    raise api_error("504")
+                yield {"id": "z"}
+
+            for module in (dynamic, manual):
+                module.clients_dashboard.networks.getNetworkClients = stalls
+            for response in (asyncio.run(dynamic.getNetworkClients("N_1")), manual.get_clients("N_1")):
+                response = json.loads(response)
+                self.assertEqual([{"id": "a"}, {"id": "z"}], response["clients"])
+                self.assertIn("failed to return one of the pages", response["_note"])
+            self.assertEqual({}, dynamic.cache.cache)
+
+            dynamic.clients_dashboard.networks.getNetworkClients = lambda networkId, **kwargs: [{"id": "a"}]
+            for _ in range(2):
+                response = json.loads(asyncio.run(dynamic.getNetworkClients("N_1")))
+                self.assertIn("may be incomplete", response["_note"])
+            self.assertEqual(1, len(dynamic.cache.cache))
 
     def test_client_list_errors_are_passed_through(self):
         with patch.dict(
@@ -1514,7 +1586,7 @@ class DynamicServerCacheTests(unittest.TestCase):
             def fail(networkId, **kwargs):
                 raise TimeoutError("timed out")
 
-            module.dashboard.networks.getNetworkClients = fail
+            module.clients_dashboard.networks.getNetworkClients = fail
             self.assertEqual({"error": "timed out", "type": "TimeoutError"},
                              json.loads(asyncio.run(module.getNetworkClients("N_1"))))
 

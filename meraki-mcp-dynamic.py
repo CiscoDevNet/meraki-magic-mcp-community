@@ -14,7 +14,7 @@ import re
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from datetime import datetime, timedelta
 from pathlib import Path
 from meraki_mcp_server import MerakiMCP
@@ -22,9 +22,11 @@ from pydantic import Field
 from meraki_mcp_config import (
     CLIENTS_MAX_PAGES,
     CLIENTS_PER_PAGE,
+    CLIENTS_SDK_OPTIONS,
     CONFIRM_DESTRUCTIVE_ACTION_PARAM,
     SDK_SECTIONS,
     clients_note,
+    fetch_network_clients,
     HTTP_TRANSPORTS,
     get_auth_token,
     get_meraki_base_url,
@@ -119,6 +121,16 @@ dashboard = meraki.DashboardAPI(
     suppress_logging=True,
     maximum_retries=3,  # Auto-retry on failures
     wait_on_rate_limit=True  # Auto-wait on rate limits instead of failing
+)
+
+# Separate client for client lists, which need different paging and timeouts
+clients_dashboard = meraki.DashboardAPI(
+    api_key=MERAKI_API_KEY,
+    base_url=MERAKI_BASE_URL,
+    caller=MERAKI_CALLER,
+    suppress_logging=True,
+    wait_on_rate_limit=True,
+    **CLIENTS_SDK_OPTIONS,
 )
 
 ###################
@@ -517,8 +529,12 @@ def _missing_required_params(section: str, method: str, params: dict) -> list:
         and name not in params
     ]
 
-def _call_meraki_method_internal(section: str, method: str, params: dict) -> str:
-    """Internal helper to call Meraki API methods"""
+def _call_meraki_method_internal(section: str, method: str, params: dict, fetch: Optional[Callable] = None) -> str:
+    """Internal helper to call Meraki API methods.
+
+    fetch replaces the SDK method for the request itself; checks, caching and truncation
+    still apply. A result with a true `page_failed` attribute is not cached.
+    """
     pagination_limited = False
     params = dict(params or {})
     confirm_destructive_action = (
@@ -573,10 +589,12 @@ def _call_meraki_method_internal(section: str, method: str, params: dict) -> str
         # out may still have been applied.
         cache_generation = cache.generation
         try:
-            result = method_func(**params)
+            result = (fetch or method_func)(**params)
         finally:
             if is_write:
                 cache.clear()
+
+        cacheable = ENABLE_CACHING and is_read and not getattr(result, "page_failed", False)
 
         # Check response size and handle large responses
         # Measure the same compact serialization that is returned to the client
@@ -606,14 +624,14 @@ def _call_meraki_method_internal(section: str, method: str, params: dict) -> str
             )
 
             # Cache the truncated response (not the full result)
-            if ENABLE_CACHING and is_read:
+            if cacheable:
                 cache_key = create_cache_key(section, method, params)
                 cache.set(cache_key, truncated_response, backing_file=filepath, generation=cache_generation)
 
             return to_json(truncated_response)
 
         # Cache read results
-        if ENABLE_CACHING and is_read:
+        if cacheable:
             cache_key = create_cache_key(section, method, params)
             cache.set(cache_key, response_data, generation=cache_generation)
 
@@ -779,11 +797,19 @@ async def getNetworkClients(
     """
     perPage = max(3, min(perPage, MAX_PER_PAGE))
     maxPages = max(1, maxPages)
-    response = json.loads(await call_meraki_method(
-        "networks", "getNetworkClients",
-        networkId=networkId, timespan=timespan, perPage=perPage, total_pages=maxPages,
-    ))
-    note = clients_note(perPage, maxPages)
+    page_failed = False
+
+    def fetch(networkId: str, **kwargs):
+        nonlocal page_failed
+        clients = fetch_network_clients(clients_dashboard.networks.getNetworkClients, networkId, **kwargs)
+        page_failed = clients.page_failed
+        return clients
+
+    params = {"networkId": networkId, "timespan": timespan, "perPage": perPage, "total_pages": maxPages}
+    response = json.loads(
+        await to_async(_call_meraki_method_internal)("networks", "getNetworkClients", params, fetch)
+    )
+    note = clients_note(perPage, maxPages, page_failed)
     if isinstance(response, list):
         return to_json({"_note": note, "_returned_items": len(response), "clients": response})
     if response.get("_response_truncated"):

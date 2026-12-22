@@ -15,7 +15,9 @@ from meraki_mcp_server import MerakiMCP
 from meraki_mcp_config import (
     CLIENTS_MAX_PAGES,
     CLIENTS_PER_PAGE,
+    CLIENTS_SDK_OPTIONS,
     clients_note,
+    fetch_network_clients,
     HTTP_TRANSPORTS,
     get_auth_token,
     get_meraki_base_url,
@@ -57,6 +59,16 @@ dashboard = meraki.DashboardAPI(
     suppress_logging=True,
     maximum_retries=3,
     wait_on_rate_limit=True,
+)
+
+# Separate client for client lists, which need different paging and timeouts
+clients_dashboard = meraki.DashboardAPI(
+    api_key=MERAKI_API_KEY,
+    base_url=MERAKI_BASE_URL,
+    caller=MERAKI_CALLER,
+    suppress_logging=True,
+    wait_on_rate_limit=True,
+    **CLIENTS_SDK_OPTIONS,
 )
 
 ###################
@@ -401,8 +413,10 @@ def get_clients(network_id: str, timespan: int = 86400, statuses: Optional[str] 
     kwargs = {"timespan": timespan, "perPage": per_page}
     if statuses:
         kwargs["statuses"] = [statuses]
-    clients = dashboard.networks.getNetworkClients(network_id, total_pages=max_pages, **kwargs) or []
-    return to_json({"_note": clients_note(per_page, max_pages), "_returned_items": len(clients), "clients": clients})
+    clients = fetch_network_clients(
+        clients_dashboard.networks.getNetworkClients, network_id, total_pages=max_pages, **kwargs
+    )
+    return to_json({"_note": clients_note(per_page, max_pages, clients.page_failed), "_returned_items": len(clients), "clients": clients})
 
 # Get client details
 @threaded_tool

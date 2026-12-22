@@ -299,9 +299,64 @@ def tool_annotation_hints(tool_name: str) -> dict[str, bool]:
 # they are small, and nothing in its response says that clients are missing.
 CLIENTS_PER_PAGE = 25
 CLIENTS_MAX_PAGES = 10
+# Later pages sometimes stall. One larger page still answers quickly, with fewer clients.
+CLIENTS_FALLBACK_PER_PAGE = 100
+
+# SDK settings for a separate client that fetches client lists. The iterator hands over
+# each page before requesting the next, so a failure does not discard the pages already
+# read, and a stalled page is given up on after one attempt instead of three of 60 seconds.
+CLIENTS_SDK_OPTIONS = {
+    "use_iterator_for_get_pages": True,
+    "maximum_retries": 1,
+    "single_request_timeout": 30,
+}
 
 
-def clients_note(per_page: int, max_pages: int) -> str:
+class ClientList(list):
+    """Clients of a network; `page_failed` is True when a page could not be read."""
+
+    page_failed = False
+
+
+def fetch_network_clients(get_clients: Callable, network_id: str, **kwargs: Any) -> ClientList:
+    """Read a network's clients page by page, keeping what was read if a page fails.
+
+    get_clients is getNetworkClients of an SDK client created with CLIENTS_SDK_OPTIONS.
+    After a failed page, one larger page is requested and merged in by client ID. The
+    error is raised if that leaves nothing to return, or if the request itself is invalid.
+    """
+    import meraki
+
+    found: dict[Any, Any] = {}
+
+    def read(**params: Any) -> None:
+        for client in get_clients(network_id, **params):
+            found.setdefault(client.get("id") or len(found), client)
+
+    page_failed = False
+    try:
+        read(**kwargs)
+    except meraki.exceptions.APIError as error:
+        status = getattr(error, "status", None) or 0
+        if 400 <= status < 500 and status != 429:
+            raise
+        page_failed = True
+        try:
+            read(**{**kwargs, "perPage": CLIENTS_FALLBACK_PER_PAGE, "total_pages": 1})
+        except meraki.exceptions.APIError:
+            if not found:
+                raise
+    clients = ClientList(found.values())
+    clients.page_failed = page_failed
+    return clients
+
+
+def clients_note(per_page: int, max_pages: int, page_failed: bool = False) -> str:
+    if page_failed:
+        return (
+            "This list is incomplete: Meraki failed to return one of the pages, so it holds only the clients "
+            "that could be read. Do not treat it as an exact count. Try again later or use a shorter timespan."
+        )
     return (
         f"This list may be incomplete: Meraki can omit clients, more so with larger pages, and at most "
         f"{max_pages} pages of {per_page} were read. Do not treat it as an exact count. For better coverage "
