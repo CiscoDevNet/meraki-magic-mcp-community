@@ -134,6 +134,7 @@ class SimpleCache:
         self.cache = {}  # insertion-ordered: oldest entry first
         self.timestamps = {}
         self.backing_files = {}
+        self.generation = 0  # incremented by clear()
 
     def _is_expired(self, key: str, now: float) -> bool:
         return now - self.timestamps[key] >= CACHE_TTL_SECONDS
@@ -153,9 +154,15 @@ class SimpleCache:
                 self._delete(key)
             return None
 
-    def set(self, key: str, value: Any, backing_file: Optional[str] = None):
-        """Set cached value, purging expired entries and enforcing the size cap"""
+    def set(self, key: str, value: Any, backing_file: Optional[str] = None, generation: Optional[int] = None):
+        """Set cached value, purging expired entries and enforcing the size cap.
+
+        Pass the generation seen before fetching the value to drop it if the cache was
+        cleared in the meantime, so a read that overlaps a write cannot store old data.
+        """
         with self._lock:
+            if generation is not None and generation != self.generation:
+                return
             now = time.monotonic()
             # Re-insert so the entry moves to the newest position
             if key in self.cache:
@@ -173,15 +180,10 @@ class SimpleCache:
     def clear(self):
         """Clear all cache"""
         with self._lock:
+            self.generation += 1
             self.cache.clear()
             self.timestamps.clear()
             self.backing_files.clear()
-
-    def invalidate(self, prefix: str):
-        """Remove all cache entries whose key starts with the given prefix."""
-        with self._lock:
-            for k in [k for k in self.cache if k.startswith(prefix)]:
-                self._delete(k)
 
     def stats(self) -> Dict:
         """Get cache statistics"""
@@ -458,9 +460,7 @@ def to_async(func):
 ###################
 
 def create_cache_key(section: str, method: str, kwargs: Dict) -> str:
-    """Create a cache key from method call.
-    Format: '<section>::<md5hash>' so invalidate(section) clears all related entries.
-    """
+    """Create a cache key from method call, in the format '<section>::<md5hash>'."""
     sorted_kwargs = json.dumps(kwargs, sort_keys=True)
     key_hash = hashlib.md5(f"{section}_{method}_{sorted_kwargs}".encode()).hexdigest()
     return f"{section}::{key_hash}"
@@ -564,12 +564,16 @@ def _call_meraki_method_internal(section: str, method: str, params: dict) -> str
                         return annotated
                 return to_json(cached)
 
-        # Call the method
-        result = method_func(**params)
-
-        # Invalidate cached read results for this section after any write operation
-        if ENABLE_CACHING and is_write:
-            cache.invalidate(section)
+        # Call the method. A write clears the whole cache because its effects show up in
+        # other sections too: claiming a device in "networks" changes the device list in
+        # "organizations". It is cleared on errors as well, since a request that timed
+        # out may still have been applied.
+        cache_generation = cache.generation
+        try:
+            result = method_func(**params)
+        finally:
+            if is_write:
+                cache.clear()
 
         # Check response size and handle large responses
         # Measure the same compact serialization that is returned to the client
@@ -601,14 +605,14 @@ def _call_meraki_method_internal(section: str, method: str, params: dict) -> str
             # Cache the truncated response (not the full result)
             if ENABLE_CACHING and is_read:
                 cache_key = create_cache_key(section, method, params)
-                cache.set(cache_key, truncated_response, backing_file=filepath)
+                cache.set(cache_key, truncated_response, backing_file=filepath, generation=cache_generation)
 
             return to_json(truncated_response)
 
         # Cache read results
         if ENABLE_CACHING and is_read:
             cache_key = create_cache_key(section, method, params)
-            cache.set(cache_key, response_data)
+            cache.set(cache_key, response_data, generation=cache_generation)
 
         return result_json
 
@@ -663,6 +667,9 @@ async def call_meraki_api_read(
 
     Use search_methods(keyword=...) to find a method and get_method_info(section, method)
     for its parameters before calling it. Use call_meraki_api for methods that make changes.
+
+    Methods with a total_pages parameter return only the first page by default, which can be
+    as few as 10 items. Pass "total_pages": "all" to get everything.
 
     Args:
         section: SDK section (organizations, networks, wireless, switch, appliance, camera, devices, sensor, sm, etc.)
@@ -733,16 +740,16 @@ async def getOrganizationAdmins(organizationId: Optional[str] = None) -> str:
 
 @mcp.tool()
 async def getOrganizationNetworks(organizationId: Optional[str] = None) -> str:
-    """Get organization networks"""
-    params = {}
+    """Get all organization networks"""
+    params = {"total_pages": "all"}
     if organizationId:
         params['organizationId'] = organizationId
     return await call_meraki_method("organizations", "getOrganizationNetworks", **params)
 
 @mcp.tool()
 async def getOrganizationDevices(organizationId: Optional[str] = None) -> str:
-    """Get organization devices"""
-    params = {}
+    """Get all organization devices"""
+    params = {"total_pages": "all"}
     if organizationId:
         params['organizationId'] = organizationId
     return await call_meraki_method("organizations", "getOrganizationDevices", **params)
@@ -754,8 +761,11 @@ async def getNetwork(networkId: str) -> str:
 
 @mcp.tool()
 async def getNetworkClients(networkId: str, timespan: int = 86400) -> str:
-    """Get network clients"""
-    return await call_meraki_method("networks", "getNetworkClients", networkId=networkId, timespan=timespan)
+    """Get all clients that used the network in the last timespan seconds (default: 1 day)"""
+    return await call_meraki_method(
+        "networks", "getNetworkClients",
+        networkId=networkId, timespan=timespan, perPage=MAX_PER_PAGE, total_pages="all",
+    )
 
 @mcp.tool()
 async def getNetworkEvents(networkId: str, productType: Optional[str] = None, perPage: int = 100) -> str:
@@ -1032,9 +1042,9 @@ async def get_cached_response(filepath: str, offset: int = 0, limit: int = 10) -
         get_cached_response(filepath="...", offset=0, limit=100)  # First 100 items
     """
     try:
-        # Enforce maximum limit
-        if limit > 100:
-            limit = 100
+        # Keep the slice within bounds; negative values would otherwise select from the end
+        limit = max(1, min(limit, 100))
+        offset = max(0, offset)
 
         # Validate path is inside cache directory before any file access
         try:

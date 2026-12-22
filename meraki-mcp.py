@@ -8,6 +8,7 @@ import json
 import meraki
 import asyncio
 import functools
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Any, TypedDict, Union, Callable
 from pydantic import BaseModel, Field
 from meraki_mcp_server import MerakiMCP
@@ -89,6 +90,11 @@ def threaded_tool(func: Callable) -> Callable:
 def _build_kwargs(**params) -> dict:
     """Return only non-None keyword arguments. Correctly handles False and 0."""
     return {k: v for k, v in params.items() if v is not None}
+
+def _parse_time(value: str) -> datetime:
+    """Parse a Meraki timestamp; those without an offset are UTC."""
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 def _guard_write(method_name: str, confirm_destructive_action: bool = False, params: Optional[dict] = None) -> str | None:
     return guard_write_operation(method_name, READ_ONLY_MODE, confirm_destructive_action, params)
@@ -763,10 +769,37 @@ def get_organization_webhook_logs(org_id: Optional[str] = None, timespan: int = 
 
 # Get network events
 @threaded_tool
-def get_network_events(network_id: str, timespan: int = 86400, per_page: int = 1000) -> str:
-    """Get network events history (auto-paginates)"""
-    events = dashboard.networks.getNetworkEvents(network_id, total_pages='all', timespan=timespan, perPage=per_page)
-    return to_json(events)
+def get_network_events(network_id: str, timespan: int = 86400, per_page: int = 1000, product_type: Optional[str] = None, max_pages: int = 10) -> str:
+    """
+    Get the events of the last timespan seconds, newest first (auto-paginates)
+
+    Args:
+        network_id: The ID of the network
+        timespan: Lookback window in seconds (default 1 day)
+        per_page: Events per request (3-1000, default 1000)
+        product_type: Required for networks with multiple device types (e.g., 'wireless', 'appliance', 'switch')
+        max_pages: Maximum number of requests (default 10). "truncated" is true in the result
+            when older events in the time window were left out because of it.
+    """
+    # The API has no time filter for events, so page back from now until the window is covered
+    since = datetime.now(timezone.utc) - timedelta(seconds=timespan)
+    kwargs = _build_kwargs(perPage=per_page, productType=product_type)
+    events = []
+    ending_before = None
+    truncated = True
+    for _ in range(max(1, max_pages)):
+        page = dashboard.networks.getNetworkEvents(
+            network_id, total_pages=1, **kwargs, **_build_kwargs(endingBefore=ending_before)
+        ) or {}
+        page_events = page.get("events") or []
+        events += [e for e in page_events if _parse_time(e["occurredAt"]) >= since]
+        page_start = page.get("pageStartAt")
+        if not page_events or not page_start or page_start == ending_before or _parse_time(page_start) <= since:
+            truncated = False
+            break
+        ending_before = page_start
+    events.sort(key=lambda e: _parse_time(e["occurredAt"]), reverse=True)
+    return to_json({"since": since.isoformat(), "truncated": truncated, "events": events})
 
 # Get network event types
 @threaded_tool
@@ -777,9 +810,9 @@ def get_network_event_types(network_id: str) -> str:
 
 # Get network alerts history
 @threaded_tool
-def get_network_alerts_history(network_id: str, timespan: int = 86400) -> str:
-    """Get network alerts history"""
-    alerts = dashboard.networks.getNetworkAlertsHistory(network_id, timespan=timespan)
+def get_network_alerts_history(network_id: str, per_page: int = 100) -> str:
+    """Get one page of the network's alerts history (3-1000 alerts, default 100). The API has no time filter."""
+    alerts = dashboard.networks.getNetworkAlertsHistory(network_id, perPage=per_page)
     return to_json(alerts)
 
 # Get network alerts settings
@@ -876,11 +909,36 @@ def get_wireless_rf_profiles(network_id: str) -> str:
 
 # Create wireless RF profile
 @threaded_tool
-def create_wireless_rf_profile(network_id: str, name: str, band_selection_type: str, **kwargs) -> str:
-    """Create a wireless RF profile"""
+def create_wireless_rf_profile(network_id: str, name: str, band_selection_type: str, client_balancing_enabled: Optional[bool] = None, min_bitrate_type: Optional[str] = None, ap_band_settings: Optional[dict] = None, two_four_ghz_settings: Optional[dict] = None, five_ghz_settings: Optional[dict] = None, six_ghz_settings: Optional[dict] = None, transmission: Optional[dict] = None, per_ssid_settings: Optional[dict] = None) -> str:
+    """
+    Create a wireless RF profile
+
+    Args:
+        network_id: The ID of the network
+        name: Unique name of the profile
+        band_selection_type: 'ssid' or 'ap'
+        client_balancing_enabled: Steer clients to the best available access point
+        min_bitrate_type: 'band' or 'ssid'
+        ap_band_settings: Settings used when band_selection_type is 'ap' (e.g., {"bandOperationMode": "dual"})
+        two_four_ghz_settings: 2.4 GHz radio settings (e.g., {"minPower": 5, "maxPower": 17})
+        five_ghz_settings: 5 GHz radio settings
+        six_ghz_settings: 6 GHz radio settings
+        transmission: Radio transmission settings (e.g., {"enabled": true})
+        per_ssid_settings: Radio settings by SSID number
+    """
     blocked = _guard_write("createNetworkWirelessRfProfile")
     if blocked:
         return blocked
+    kwargs = _build_kwargs(
+        clientBalancingEnabled=client_balancing_enabled,
+        minBitrateType=min_bitrate_type,
+        apBandSettings=ap_band_settings,
+        twoFourGhzSettings=two_four_ghz_settings,
+        fiveGhzSettings=five_ghz_settings,
+        sixGhzSettings=six_ghz_settings,
+        transmission=transmission,
+        perSsidSettings=per_ssid_settings,
+    )
     result = dashboard.wireless.createNetworkWirelessRfProfile(network_id, name, bandSelectionType=band_selection_type, **kwargs)
     return to_json(result)
 
