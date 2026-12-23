@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import meraki_change_preview as change_preview
 import meraki_mcp_config as config
 import meraki_sdk_index as sdk_index
 
@@ -1220,18 +1221,20 @@ class DynamicServerSdkTests(unittest.TestCase):
     """The dynamic server on top of the real SDK, with its HTTP requests recorded."""
 
     @contextmanager
-    def _module(self, read_only="false"):
+    def _module(self, read_only="false", responses=None, **env):
         import httpx
 
         requests = []
 
         def respond(request):
             requests.append((request.method, request.url.path, request.content))
-            return httpx.Response(200, json={"ok": True})
+            status, body = (responses or {}).get(request.url.path.removeprefix("/api/v1"), (200, {"ok": True}))
+            return httpx.Response(status, json=body)
 
         with patch.dict(
             os.environ,
-            {"MERAKI_API_KEY": "dummy", "READ_ONLY_MODE": read_only, "ENABLE_FILE_CACHING": "false"}, clear=True
+            {"MERAKI_API_KEY": "dummy", "READ_ONLY_MODE": read_only, "ENABLE_FILE_CACHING": "false", **env},
+            clear=True
         ), fake_runtime_modules():
             module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_real_sdk")
             sys.modules.pop("meraki")
@@ -1241,6 +1244,68 @@ class DynamicServerSdkTests(unittest.TestCase):
                 module._METHOD_INDEX, lambda section, name: getattr(getattr(module.dashboard, section), name))
             module.dashboard._session._client = httpx.Client(transport=httpx.MockTransport(respond))
             yield module, requests
+
+    @staticmethod
+    def _preview(module, section, method, params):
+        return json.loads(asyncio.run(module.preview_change(section, method, params)))
+
+    def test_preview_compares_with_fresh_settings_and_changes_nothing(self):
+        responses = {"/networks/N": (200, {"id": "N", "name": "old", "timeZone": "UTC"})}
+        for read_only in ("true", "false"):
+            with self.subTest(read_only=read_only), self._module(read_only, responses) as (module, requests):
+                module._call_meraki_method_internal("networks", "getNetwork", {"networkId": "N"})  # now cached
+                params = {"networkId": "N", "name": "new", "timeZone": "UTC"}
+                preview = self._preview(module, "networks", "updateNetwork", params)
+                self.assertEqual({"name": {"current": "old", "proposed": "new"}}, preview["changes"])
+                self.assertEqual({"networkId": "N"}, preview["target"])
+                self.assertEqual(read_only == "true", "read_only_mode" in preview)
+                deletion = self._preview(module, "networks", "deleteNetwork",
+                                         {"networkId": "N", "confirm_destructive_action": True})
+                self.assertEqual("old", deletion["will_be_deleted"]["name"])
+                self.assertEqual(["GET"] * 3, [method for method, _, _ in requests])
+
+    def test_preview_finds_entries_that_can_only_be_listed(self):
+        responses = {"/organizations/1/admins": (200, [{"id": "7", "name": "a"}, {"id": "8", "name": "b"}])}
+        with self._module(responses=responses, MERAKI_ORG_ID="1") as (module, _):
+            preview = self._preview(module, "organizations", "updateOrganizationAdmin", {"adminId": "8", "name": "c"})
+            self.assertEqual({"name": {"current": "b", "proposed": "c"}}, preview["changes"])
+            missing = self._preview(module, "organizations", "deleteOrganizationAdmin", {"adminId": "9"})
+            self.assertEqual("The target of this change was not found", missing["error"])
+
+    def test_preview_reports_what_it_cannot_do(self):
+        responses = {"/networks/N": (404, {"errors": ["Not found"]})}
+        with self._module(responses=responses) as (module, requests):
+            created = self._preview(module, "organizations", "createOrganizationNetwork",
+                                    {"organizationId": "1", "name": "n", "productTypes": ["switch"]})
+            self.assertFalse(created["comparison_available"])
+            self.assertEqual({"nmae": "name"}, self._preview(
+                module, "networks", "updateNetwork", {"networkId": "N", "nmae": "x"})["did_you_mean"])
+            self.assertEqual(["networkId"], self._preview(
+                module, "networks", "updateNetwork", {"name": "x"})["missing_required_parameters"])
+            self.assertIn("error", self._preview(module, "networks", "getNetwork", {"networkId": "N"}))
+            self.assertEqual([], requests)
+            # The module was loaded with a stand-in for the SDK, whose exceptions differ from the real ones
+            with patch.object(module.meraki, "exceptions", sys.modules["meraki.exceptions"]):
+                failed = self._preview(module, "networks", "updateNetwork", {"networkId": "N", "name": "x"})
+            self.assertEqual("Could not read the current settings", failed["error"])
+
+    def test_preview_of_any_write_only_reads(self):
+        with self._module(responses={}) as (module, requests):
+            compared = {"update": [0, 0], "delete": [0, 0]}
+            for section, names in module._METHOD_INDEX.items():
+                for name in names:
+                    if config.is_read_only_operation(name) or name in sdk_index.UNSENT_PARAMETERS:
+                        continue
+                    method = getattr(getattr(module.dashboard, section), name)
+                    params = {key: "1" for key in change_preview._required(method)}
+                    self._preview(module, section, name, params)
+                    if name[:6] in compared:
+                        source = change_preview.find_current_settings(
+                            getattr(module.dashboard, section), name, params)
+                        compared[name[:6]][source is not None] += 1
+            self.assertEqual({"GET"}, {method for method, _, _ in requests})
+            for verb, (without, with_settings) in compared.items():
+                self.assertGreater(with_settings, 5 * without, verb)
 
     def test_misspelled_parameters_never_reach_meraki(self):
         with self._module() as (module, requests):
@@ -1286,6 +1351,53 @@ class DynamicServerSdkTests(unittest.TestCase):
             info = json.loads(asyncio.run(module.get_method_info("networks", "updateNetwork")))
             self.assertEqual(["networkId"], list(info["parameters"]))
             self.assertIn("timeZone", info["optional_parameters"])
+
+
+class CompareSettingsTests(unittest.TestCase):
+    RULES = [
+        {"comment": "web", "policy": "allow", "destPort": "443", "syslogEnabled": True},
+        {"comment": "dns", "policy": "allow", "destPort": "53", "syslogEnabled": False},
+        {"comment": "Default rule", "policy": "allow", "destPort": "Any", "syslogEnabled": False},
+    ]
+
+    def _compare(self, current, proposed):
+        return change_preview.compare_settings(current, proposed)
+
+    def test_only_differences_are_changes(self):
+        result = self._compare(
+            {"name": "old", "vlan": 10, "enabled": True, "notes": None},
+            {"name": "new", "vlan": "10", "enabled": True, "notes": "x", "psk": "s"})
+        self.assertEqual({
+            "changes": {"name": {"current": "old", "proposed": "new"}, "notes": {"current": None, "proposed": "x"}},
+            "already_set": ["vlan", "enabled"],
+            "current_value_unknown": {"psk": "s"},
+        }, result)
+        # True and 1 are not the same setting value
+        self.assertIn("a", self._compare({"a": True}, {"a": 1})["changes"])
+
+    def test_nested_settings(self):
+        result = self._compare({"lan": {"ip": "1", "mask": 24}}, {"lan": {"ip": "2"}})
+        self.assertEqual({"lan.ip": {"current": "1", "proposed": "2"}}, result["changes"])
+        self.assertEqual(["lan.mask"], result["nested_settings_left_out"])
+
+    def test_entries_lost_from_a_replaced_list_are_shown(self):
+        new = {"comment": "ssh", "policy": "deny", "destPort": "22", "syslogEnabled": False}
+        changes = self._compare({"rules": self.RULES}, {"rules": [new]})["changes"]
+        self.assertEqual({"rules": {"removed": self.RULES[:2], "added": [new], "kept_entries": 0}}, changes)
+        self.assertEqual(self.RULES[:2], self._compare({"rules": self.RULES}, {"rules": []})["changes"]["rules"]["removed"])
+        # Leaving out the default rule, which Meraki adds itself, is not a change
+        self.assertEqual({}, self._compare({"rules": self.RULES}, {"rules": self.RULES[:2]})["changes"])
+        self.assertEqual({}, self._compare({"rules": self.RULES}, {"rules": self.RULES})["changes"])
+
+    def test_reordered_and_shortened_entries_are_shown(self):
+        web, dns, _ = self.RULES
+        self.assertEqual({"reordered": True, "kept_entries": 2},
+                         self._compare({"rules": self.RULES}, {"rules": [dns, web]})["changes"]["rules"])
+        short = {"comment": "web", "policy": "allow", "destPort": 443}
+        self.assertEqual({"settings_left_out_of_kept_entries": ["syslogEnabled"], "kept_entries": 2},
+                         self._compare({"rules": self.RULES}, {"rules": [short, dns]})["changes"]["rules"])
+        self.assertEqual({"removed": ["a"], "added": ["c"], "kept_entries": 1},
+                         self._compare({"tags": ["a", "b"]}, {"tags": ["b", "c"]})["changes"]["tags"])
 
 
 class SelectFieldsTests(unittest.TestCase):
@@ -1634,7 +1746,7 @@ class DeploymentDefaultsTests(unittest.TestCase):
         users = re.findall(r"^USER\s+(\S+)", dockerfile, flags=re.M)
         self.assertTrue(users, "Dockerfile must set USER")
         self.assertNotIn(users[-1], ("root", "0"))
-        for module in ("meraki_mcp_config.py", "meraki_mcp_server.py", "meraki_sdk_index.py"):
+        for module in ("meraki_change_preview.py", "meraki_mcp_config.py", "meraki_mcp_server.py", "meraki_sdk_index.py"):
             self.assertIn(module, dockerfile)
 
     def test_compose_publishes_on_loopback_by_default_and_requires_the_token(self):

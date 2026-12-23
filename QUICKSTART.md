@@ -9,6 +9,7 @@ The dynamic server does not register one MCP tool per Meraki endpoint. It expose
 - **12 pre-registered tools** for the most common operations, such as `getOrganizations`, `getOrganizationNetworks`, `getNetworkClients` and `getDeviceSwitchPorts`
 - **`call_meraki_api_read`**, a generic caller that can only run `get*`/`list*` methods, so it is safe to always allow in your MCP client
 - **`call_meraki_api`**, a generic caller that reaches every method in the Meraki Python SDK (more than 1,000 as of SDK 4.7)
+- **`preview_change`**, which shows the current settings next to the proposed ones without changing anything
 - **Discovery tools** (`list_all_methods`, `search_methods`, `get_method_info`) to find methods and their parameters
 - **Cache and configuration tools** (`get_mcp_config`, `cache_stats`, `cache_clear`, `get_cached_response`, `list_cached_responses`, `clear_cached_files`)
 
