@@ -17,6 +17,7 @@ import time
 from typing import Annotated, Any, Callable, Dict, List, Optional
 from datetime import datetime, timedelta
 from pathlib import Path
+from meraki_change_preview import preview_change as build_change_preview
 from meraki_mcp_server import MerakiMCP
 from pydantic import Field
 from meraki_sdk_index import (
@@ -748,6 +749,58 @@ def _call_meraki_method_internal(section: str, method: str, params: dict, fetch:
             "type": type(e).__name__
         })
 
+def _preview_change_internal(section: str, method: str, params: dict) -> str:
+    """Compare a change with the current settings. Reads them from Meraki, because cached ones may be outdated."""
+    params = dict(params or {})
+    pop_destructive_confirmation(params)
+    try:
+        method_func, lookup_error = _resolve_sdk_method(section, method)
+        if lookup_error:
+            return to_json(lookup_error)
+        if is_read_only_operation(method):
+            return to_json({
+                "error": "preview_change is for methods that make changes",
+                "method": method,
+                "hint": "Use call_meraki_api_read for get*/list* methods"
+            })
+        if "organizationId" in inspect.signature(method_func).parameters and MERAKI_ORG_ID:
+            params.setdefault("organizationId", MERAKI_ORG_ID)
+        rejected = unsent_parameters_error(method) or unknown_parameters_error(method, method_func, params)
+        if rejected:
+            return to_json(rejected)
+        missing = _missing_required_params(section, method, params)
+        if missing:
+            return to_json({
+                "error": "Invalid parameters",
+                "missing_required_parameters": missing,
+                "hint": "Nothing has been changed. Pass the same parameters object that the change will use"
+            })
+
+        preview = build_change_preview(getattr(dashboard, section), method, params)
+        if READ_ONLY_MODE:
+            preview["read_only_mode"] = "The change itself is blocked while READ_ONLY_MODE is enabled"
+        response = to_json(preview)
+        estimated_tokens = estimate_token_count(response)
+        if ENABLE_FILE_CACHING and estimated_tokens > MAX_RESPONSE_TOKENS:
+            try:
+                filepath = save_response_to_file(preview, section, method, params)
+            except OSError as e:
+                print(f"WARNING: could not save large preview to the cache directory: {e}", file=sys.stderr)
+            else:
+                return to_json(create_truncated_response(
+                    preview, filepath, section, method, params, estimated_tokens, False
+                ))
+        return response
+    except meraki.exceptions.APIError as e:
+        return to_json({
+            "error": "Could not read the current settings",
+            "message": str(e),
+            "status": getattr(e, 'status', 'unknown'),
+            "hint": "Nothing has been changed"
+        })
+    except Exception as e:
+        return to_json({"error": str(e), "type": type(e).__name__, "hint": "Nothing has been changed"})
+
 async def call_meraki_method(section: str, method: str, fields: Optional[List[str]] = None, **params) -> str:
     """Internal async wrapper for pre-registered tools"""
     return await to_async(_call_meraki_method_internal)(section, method, params, fields=fields)
@@ -810,6 +863,9 @@ async def call_meraki_api(
     Call any Meraki API method - provides access to the full Meraki Dashboard API.
     Use this for changes; prefer call_meraki_api_read for get*/list* methods.
 
+    Before an update or delete, call preview_change with the same arguments, show the user
+    what will change and wait for their approval, unless they asked to skip the preview.
+
     Use search_methods(keyword=...) to find a method and get_method_info(section, method)
     for its parameters before calling it.
 
@@ -828,6 +884,32 @@ async def call_meraki_api(
     """
     # Call internal method (parameters is always a dict due to default_factory)
     return await to_async(_call_meraki_method_internal)(section, method, parameters)
+
+@mcp.tool()
+async def preview_change(
+    section: str,
+    method: str,
+    parameters: Dict[str, Any] = Field(
+        default_factory=dict,
+        json_schema_extra={
+            'type': 'object',
+            'properties': {},
+            'additionalProperties': True
+        }
+    )
+) -> str:
+    """
+    Show the current settings next to the proposed ones before making a change. Never changes anything.
+
+    Takes the same arguments as call_meraki_api. For an update it lists only what would change,
+    including list entries that would be lost; for a delete it returns what would be deleted.
+
+    Args:
+        section: SDK section of the change
+        method: Method that would make the change (e.g., updateNetworkWirelessSsid)
+        parameters: Dict of the method's arguments, exactly as the change would send them
+    """
+    return await to_async(_preview_change_internal)(section, method, parameters)
 
 ###################
 # MOST COMMON TOOLS (Pre-registered for convenience)
@@ -947,7 +1029,12 @@ async def updateDeviceSwitchPort(
     vlan: Optional[int] = None,
     voiceVlan: Optional[int] = None,
 ) -> str:
-    """Update switch port configuration. For the full parameter set use call_meraki_api."""
+    """
+    Update switch port configuration. For the full parameter set use call_meraki_api.
+
+    First call preview_change(section="switch", method="updateDeviceSwitchPort", ...) and show
+    the user what will change.
+    """
     params = {
         "serial": serial,
         "portId": portId,
@@ -1170,6 +1257,7 @@ async def get_mcp_config() -> str:
                                   "getNetworkWirelessSsids", "getDeviceSwitchPorts", "updateDeviceSwitchPort"],
         "read_caller": "call_meraki_api_read - every get*/list* method in the exposed SDK sections",
         "generic_caller": "call_meraki_api - access every method in the exposed SDK sections",
+        "change_preview": "preview_change - current settings next to the proposed ones, without changing anything",
         "total_available_methods": TOTAL_METHODS,
         "read_only_mode": READ_ONLY_MODE,
         "meraki_base_url": MERAKI_BASE_URL,

@@ -6,13 +6,14 @@ This project ships two MCP servers:
 
 | Feature | Manual (`meraki-mcp.py`) | Dynamic (`meraki-mcp-dynamic.py`) |
 |---------|--------------------------|-----------------------------------|
-| **MCP tools** | 83 hand-written tools | 23 tools: 12 common operations, `call_meraki_api_read`, `call_meraki_api`, and discovery/cache helpers |
+| **MCP tools** | 83 hand-written tools | 24 tools: 12 common operations, `call_meraki_api_read`, `call_meraki_api`, `preview_change`, and discovery/cache helpers |
 | **API coverage** | The endpoints those 83 tools wrap | Every method in the Meraki Python SDK (more than 1,000 as of SDK 4.7) |
 | **Type safety** | Pydantic schemas for complex updates | Generic `parameters` object, checked by the SDK |
 | **Documentation** | Hand-written descriptions | SDK docstrings via `get_method_info` |
 | **Maintenance** | Each tool is updated by hand | New SDK methods are available after an SDK upgrade |
 | **Read-only mode** | Yes (`READ_ONLY_MODE`, default on) | Yes (`READ_ONLY_MODE`, default on) |
 | **Destructive confirmation** | Yes | Yes |
+| **Preview of changes** | No | Yes (`preview_change`) |
 | **Response caching and size limits** | No | Yes |
 | **Transports** | stdio, HTTP, SSE | stdio, HTTP, SSE |
 | **Docker** | Supported | Supported (default) |
@@ -64,6 +65,9 @@ The full list with arguments is in [README.md](README.md#manual-mcp-tools-refere
 | spaces | 2 |
 
 Run `python3 inspect_tools.py` or call `list_all_methods` for the counts in your installed SDK.
+
+**Change preview (1)**
+`preview_change(section, method, parameters)` shows the current settings next to the proposed ones and changes nothing.
 
 **Discovery tools (3)**
 `list_all_methods`, `search_methods`, `get_method_info`

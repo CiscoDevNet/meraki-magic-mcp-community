@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN useradd --system --uid 10001 --create-home --home-dir /home/mcp --shell /usr/sbin/nologin mcp && chmod 700 /home/mcp
 
 # Copy application files
-COPY meraki_mcp_config.py meraki_mcp_server.py meraki_sdk_index.py meraki-mcp.py meraki-mcp-dynamic.py ./
+COPY meraki_change_preview.py meraki_mcp_config.py meraki_mcp_server.py meraki_sdk_index.py meraki-mcp.py meraki-mcp-dynamic.py ./
 COPY entrypoint.sh ./
 RUN chmod 755 entrypoint.sh
 
