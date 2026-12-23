@@ -1249,6 +1249,7 @@ class DynamicServerSdkTests(unittest.TestCase):
 
             self.assertEqual({"nmae": "name"}, call("updateNetwork", {"networkId": "N", "nmae": "x"})["did_you_mean"])
             self.assertEqual("Unknown parameters", call("getNetworkClients", {"networkId": "N", "statues": []})["error"])
+            self.assertIn("next to parameters", call("getNetworkClients", {"networkId": "N", "fields": ["ip"]})["hint"])
             # Not asked to confirm a call that cannot work
             self.assertEqual("Unknown parameters", call("deleteNetwork", {"networkID": "N"})["error"])
             response = json.loads(module._call_meraki_method_internal(
@@ -1285,6 +1286,137 @@ class DynamicServerSdkTests(unittest.TestCase):
             info = json.loads(asyncio.run(module.get_method_info("networks", "updateNetwork")))
             self.assertEqual(["networkId"], list(info["parameters"]))
             self.assertIn("timeZone", info["optional_parameters"])
+
+
+class SelectFieldsTests(unittest.TestCase):
+    DEVICE = {"serial": "Q1", "name": "sw", "lan": {"ip": "10.0.0.1", "mask": 24},
+              "ports": [{"id": 1, "up": True}, {"id": 2, "up": False}]}
+
+    def test_nested_objects_and_lists(self):
+        self.assertEqual(
+            ([{"serial": "Q1", "lan": {"ip": "10.0.0.1"}, "ports": [{"id": 1}, {"id": 2}]}], []),
+            config.select_fields([self.DEVICE], ["serial", "lan.ip", "ports.id"]))
+        # Asking for an object as well as something inside it returns the whole object
+        for fields in (["lan", "lan.ip"], ["lan.ip", "lan"]):
+            self.assertEqual(({"lan": self.DEVICE["lan"]}, []), config.select_fields(self.DEVICE, fields))
+
+    def test_missing_fields_are_reported(self):
+        selected, not_found = config.select_fields([self.DEVICE], ["name", "nmae", "lan.gateway"])
+        self.assertEqual("sw", selected[0]["name"])
+        self.assertEqual(["nmae", "lan.gateway"], not_found)
+        # Present in one item is enough, and an empty value says nothing about the names inside it
+        self.assertEqual([], config.select_fields([{"a": 1}, {"b": 2}], ["a", "b"])[1])
+        self.assertEqual([], config.select_fields([{"lan": None, "ports": []}], ["lan.ip", "ports.id"])[1])
+        self.assertEqual(([], []), config.select_fields([], ["anything"]))
+
+    def test_wrapped_lists_keep_their_paging_details(self):
+        data = {"items": [self.DEVICE], "meta": {"counts": 1}}
+        self.assertEqual(({"items": [{"serial": "Q1"}], "meta": {"counts": 1}}, []),
+                         config.select_fields(data, ["serial"]))
+        self.assertEqual(({"items": [{"serial": "Q1"}]}, []), config.select_fields(data, ["items.serial"]))
+
+    def test_every_listed_name_can_be_selected(self):
+        names = config.field_names([self.DEVICE])
+        self.assertIn("ports.up", names)
+        self.assertEqual("serial", names[0])
+        self.assertEqual([], config.select_fields([self.DEVICE], names)[1])
+
+
+class FieldSelectionToolTests(unittest.TestCase):
+    @contextmanager
+    def _module(self, result, **env):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as cache_dir, patch.dict(
+            os.environ,
+            {"MERAKI_API_KEY": "dummy", "MAX_RESPONSE_TOKENS": "500", "RESPONSE_CACHE_DIR": cache_dir, **env},
+            clear=True,
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_fields")
+            calls = []
+
+            def get_devices(organizationId, total_pages=1):
+                calls.append(organizationId)
+                return result
+
+            module.dashboard.organizations = types.SimpleNamespace(getOrganizationDevices=get_devices)
+            yield module, calls
+
+    @staticmethod
+    def _run(coroutine):
+        return json.loads(asyncio.run(coroutine))
+
+    def test_large_list_fits_and_is_fetched_once(self):
+        devices = [{"serial": f"Q{i}", "name": f"d{i}", "notes": "x" * 200} for i in range(40)]
+        for env in ({}, {"ENABLE_FILE_CACHING": "false"}):
+            with self.subTest(env=env), self._module(devices, **env) as (module, calls):
+                names = self._run(module.getOrganizationDevices("1", fields=["name"]))
+                self.assertEqual([{"name": d["name"]} for d in devices], names)
+                serials = self._run(module.getOrganizationDevices("1", fields=["serial"]))
+                self.assertEqual([{"serial": d["serial"]} for d in devices], serials)
+                self.assertEqual(["1"], calls)
+        with self._module(devices) as (module, calls):
+            truncated = self._run(module.getOrganizationDevices("1"))
+            self.assertTrue(truncated["_response_truncated"])
+            self.assertEqual(40, len(self._run(module.getOrganizationDevices("1", fields=["name"]))))
+            path = truncated["_full_response_cached"]
+            page = self._run(module.get_cached_response(path, limit=2, fields=["name"]))
+            self.assertEqual([{"name": "d0"}, {"name": "d1"}], page["data"])
+            self.assertIn("fields=['name']", page["_hints"]["next_page"])
+            self.assertEqual("None of the requested fields are in the response",
+                             self._run(module.get_cached_response(path, fields=["nope"]))["error"])
+            # The full response is still what a call without fields returns
+            self.assertTrue(self._run(module.getOrganizationDevices("1"))["_response_truncated"])
+            self.assertEqual(["1"], calls)
+            os.remove(path)
+            self.assertEqual(40, len(self._run(module.getOrganizationDevices("1", fields=["name"]))))
+            self.assertEqual(["1", "1"], calls)
+
+    def test_selection_that_is_still_too_large_is_truncated(self):
+        devices = [{"serial": f"Q{i}", "notes": "x" * 200} for i in range(40)]
+        with self._module(devices) as (module, _):
+            text = asyncio.run(module.getOrganizationDevices("1", fields=["notes"]))
+            self.assertLessEqual(len(text), module.MAX_RESPONSE_CHARS)
+            response = json.loads(text)
+            self.assertTrue(response["_response_truncated"])
+            self.assertEqual(40, response["_total_items"])
+            self.assertNotIn("serial", response["_preview"][0])
+
+    def test_wrong_names_list_the_available_ones(self):
+        with self._module([{"serial": "Q1", "name": "a"}]) as (module, _):
+            error = self._run(module.getOrganizationDevices("1", fields=["nmae"]))
+            self.assertEqual(["serial", "name"], error["available_fields"])
+            partial = self._run(module.getOrganizationDevices("1", fields=["name", "zzz"]))
+            self.assertEqual((["zzz"], [{"name": "a"}]), (partial["_fields_not_found"], partial["data"]))
+
+    def test_errors_are_not_mistaken_for_data(self):
+        with self._module([]) as (module, _):
+            response = self._run(module.call_meraki_api_read("organizations", "getNothing", {}, fields=["name"]))
+            self.assertIn("not found", response["error"])
+            self.assertEqual([], self._run(module.getOrganizationDevices("1", fields=["name"])))
+
+    def test_client_list_keeps_its_note(self):
+        with self._module([]) as (module, _):
+            clients = config.ClientList([{"id": "k1", "mac": "m1", "ip": "i1"}])
+            module.dashboard.networks = types.SimpleNamespace(getNetworkClients=lambda networkId, **kwargs: clients)
+            with patch.object(module, "fetch_network_clients", lambda *args, **kwargs: clients):
+                for fields in (["mac"], ["mac", "zzz"]):
+                    response = self._run(module.getNetworkClients("N", fields=fields))
+                    self.assertEqual([{"mac": "m1"}], response["clients"])
+                    self.assertIn("_note", response)
+
+    def test_clients_can_pass_fields_through_the_protocol(self):
+        with patch.dict(
+            os.environ, {"MERAKI_API_KEY": "dummy", "ENABLE_FILE_CACHING": "false"}, clear=True
+        ), fake_meraki_module():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_fields_protocol")
+            module.dashboard.organizations = types.SimpleNamespace(
+                getOrganizationDevices=lambda organizationId: [{"serial": "Q1", "name": "a"}])
+            for fields in (["name"], '["name"]'):  # some clients send lists as JSON text
+                result = asyncio.run(module.mcp.call_tool("call_meraki_api_read", {
+                    "section": "organizations", "method": "getOrganizationDevices",
+                    "parameters": {"organizationId": "1"}, "fields": fields}))
+                self.assertIn('[{\\"name\\":\\"a\\"}]', json.dumps(result, default=lambda o: o.model_dump()))
 
 
 class CompactOutputTests(unittest.TestCase):

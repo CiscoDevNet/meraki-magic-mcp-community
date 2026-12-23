@@ -88,9 +88,22 @@ Discovery tools to find and use any API method:
 4. **get_mcp_config** - View MCP configuration
 5. **cache_stats** - View caching statistics
 6. **cache_clear** - Clear the in-memory response cache
-7. **get_cached_response** - Page through a large response that was saved to a cache file
+7. **get_cached_response** - Page through a large response that was saved to a cache file (optional `fields`)
 8. **list_cached_responses** - List cached response files
 9. **clear_cached_files** - Delete cached response files older than a given age
+
+## Keep Large Lists Small
+
+Read tools that return lists accept `fields`, the names to return for each item. A dot reaches into nested objects:
+
+```
+call_meraki_api_read(section="organizations", method="getOrganizationDevicesStatuses",
+                     parameters={"total_pages": "all"}, fields=["name", "status", "components.powerSupplies"])
+```
+
+`fields` goes next to `parameters`, not inside it. If a name is not in the response, the answer lists the available ones. Meraki leaves out fields that have no value, so a name can also be missing for that reason.
+
+The full response stays cached, so asking for other fields within `CACHE_TTL_SECONDS` does not call Meraki again. `get_cached_response` accepts `fields` too.
 
 ## Deployment
 

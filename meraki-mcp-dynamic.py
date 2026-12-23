@@ -14,7 +14,7 @@ import re
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Annotated, Any, Callable, Dict, List, Optional
 from datetime import datetime, timedelta
 from pathlib import Path
 from meraki_mcp_server import MerakiMCP
@@ -34,6 +34,7 @@ from meraki_mcp_config import (
     SDK_SECTIONS,
     clients_note,
     fetch_network_clients,
+    field_names,
     HTTP_TRANSPORTS,
     get_auth_token,
     get_meraki_base_url,
@@ -43,6 +44,7 @@ from meraki_mcp_config import (
     is_read_only_operation,
     is_write_operation,
     pop_destructive_confirmation,
+    select_fields,
     normalize_transport,
     serve_http,
     to_json,
@@ -175,6 +177,11 @@ class SimpleCache:
                     return self.cache[key]
                 self._delete(key)
             return None
+
+    def backing_file(self, key: str) -> Optional[str]:
+        """Path of the file with the full response when the cached value is only a preview"""
+        with self._lock:
+            return self.backing_files.get(key)
 
     def set(self, key: str, value: Any, backing_file: Optional[str] = None, generation: Optional[int] = None):
         """Set cached value, purging expired entries and enforcing the size cap.
@@ -411,8 +418,12 @@ def build_preview(data: Any, budget_chars: Optional[int] = None) -> Any:
     return _truncate_value(data, budget)
 
 def create_truncated_response(data: Any, filepath: str, section: str, method: str,
-                              params: Dict, estimated_tokens: int, pagination_limited: bool) -> Dict:
-    """Fit the retrieval path, preview and optional metadata in the serialized budget."""
+                              params: Dict, estimated_tokens: int, pagination_limited: bool,
+                              fields: Optional[List[str]] = None) -> Dict:
+    """Fit the retrieval path, preview and optional metadata in the serialized budget.
+
+    With fields, data holds only those fields, while the file holds the full response.
+    """
     response = {"_response_truncated": True}
 
     def include(key: str, value: Any) -> bool:
@@ -442,9 +453,11 @@ def create_truncated_response(data: Any, filepath: str, section: str, method: st
     if pagination_limited:
         include("_pagination_message", f"Request modified: pagination limited to {MAX_PER_PAGE} items per page")
     include("parameters", params)
+    selection = f", fields={fields}" if fields else ""
     include("_hints", {
+        "select_fields": "Repeat the call with fields=['serial', 'name', ...] to get only those fields of every item",
         "reduce_page_size": f"Reduce request: Use perPage parameter with value <= {MAX_PER_PAGE}",
-        "access_via_mcp_paginated": f"get_cached_response(filepath='{filepath}', offset=0, limit=10) - Returns 10 items at a time",
+        "access_via_mcp_paginated": f"get_cached_response(filepath='{filepath}', offset=0, limit=10{selection}) - Returns 10 items at a time",
         "access_via_cli_full": f"cat {filepath} | jq '.data' - View all data",
         "search_via_cli": f"cat {filepath} | jq '.data[] | select(.field == \"value\")' - Search/filter",
         "count_via_cli": f"cat {filepath} | jq '.data | length' - Count items",
@@ -465,6 +478,39 @@ def enforce_pagination_limits(params: Dict, method: str) -> Dict:
                 # Note: We'll add a warning in the response about this
 
     return params
+
+###################
+# FIELD SELECTION
+###################
+
+Fields = Annotated[Optional[List[str]], Field(
+    description="Return only these fields, e.g. ['name', 'lan.ip']"  # short, because it is repeated per tool
+)]
+
+def fields_not_found_error(data: Any, fields: List[str]) -> Dict:
+    return {
+        "error": "None of the requested fields are in the response",
+        "fields_not_found": fields,
+        "available_fields": field_names(data),
+        "hint": "Repeat the call with fields from available_fields",
+    }
+
+def select_response(data: Any, fields: List[str], filepath: Optional[str], section: str, method: str,
+                    params: Dict, pagination_limited: bool) -> str:
+    """Serialize only the given fields of a response, within the response budget when it is saved to a file."""
+    selected, not_found = select_fields(data, fields)
+    if len(not_found) == len(set(fields)):
+        return to_json(fields_not_found_error(data, not_found))
+    response = selected
+    if not_found:
+        response = {"_fields_not_found": not_found, "_available_fields": field_names(data), "data": selected}
+    response_json = to_json(response)
+    estimated_tokens = estimate_token_count(response_json)
+    if filepath and estimated_tokens > MAX_RESPONSE_TOKENS:
+        return to_json(create_truncated_response(
+            selected, filepath, section, method, params, estimated_tokens, pagination_limited, fields
+        ))
+    return response_json
 
 ###################
 # ASYNC UTILITIES
@@ -536,11 +582,15 @@ def _missing_required_params(section: str, method: str, params: dict) -> list:
         and name not in params
     ]
 
-def _call_meraki_method_internal(section: str, method: str, params: dict, fetch: Optional[Callable] = None) -> str:
+def _call_meraki_method_internal(section: str, method: str, params: dict, fetch: Optional[Callable] = None,
+                                 fields: Optional[List[str]] = None) -> str:
     """Internal helper to call Meraki API methods.
 
     fetch replaces the SDK method for the request itself; checks, caching and truncation
     still apply. A result with a true `page_failed` attribute is not cached.
+
+    fields reduces what a read returns. The full response is still cached, so asking for
+    other fields of the same response does not call Meraki again.
     """
     pagination_limited = False
     params = dict(params or {})
@@ -564,6 +614,11 @@ def _call_meraki_method_internal(section: str, method: str, params: dict, fetch:
         # The SDK drops parameters it does not know, which would turn a misspelled setting
         # into an empty update that looks successful
         rejected = unsent_parameters_error(method) or unknown_parameters_error(method, method_func, params)
+        if rejected and is_read and "fields" in rejected.get("unknown_parameters", []):
+            rejected["hint"] = (
+                "Nothing was sent to Meraki. To choose the fields to return, pass fields to "
+                "call_meraki_api_read next to parameters, not inside it"
+            )
         if rejected and not (READ_ONLY_MODE and is_write):
             return to_json(rejected)
 
@@ -588,6 +643,14 @@ def _call_meraki_method_internal(section: str, method: str, params: dict, fetch:
         if ENABLE_CACHING and is_read:
             cache_key = create_cache_key(section, method, params)
             cached = cache.get(cache_key)
+            if cached is not None and fields:
+                filepath = cache.backing_file(cache_key)
+                full = load_response_from_file(filepath) if filepath else cached
+                if full is not None:
+                    return select_response(
+                        full, fields, filepath, section, method, original_params, pagination_limited
+                    )
+                cached = None  # the file is gone, so read it again
             if cached is not None:
                 # Annotate a copy so the stored entry is never modified
                 if isinstance(cached, dict):
@@ -641,6 +704,10 @@ def _call_meraki_method_internal(section: str, method: str, params: dict, fetch:
                 cache_key = create_cache_key(section, method, params)
                 cache.set(cache_key, truncated_response, backing_file=filepath, generation=cache_generation)
 
+            if fields:
+                return select_response(
+                    result, fields, filepath, section, method, original_params, pagination_limited
+                )
             return to_json(truncated_response)
 
         # Cache read results
@@ -648,6 +715,8 @@ def _call_meraki_method_internal(section: str, method: str, params: dict, fetch:
             cache_key = create_cache_key(section, method, params)
             cache.set(cache_key, response_data, generation=cache_generation)
 
+        if fields:
+            return select_response(result, fields, None, section, method, original_params, pagination_limited)
         return result_json
 
     except meraki.exceptions.APIError as e:
@@ -679,9 +748,9 @@ def _call_meraki_method_internal(section: str, method: str, params: dict, fetch:
             "type": type(e).__name__
         })
 
-async def call_meraki_method(section: str, method: str, **params) -> str:
+async def call_meraki_method(section: str, method: str, fields: Optional[List[str]] = None, **params) -> str:
     """Internal async wrapper for pre-registered tools"""
-    return await to_async(_call_meraki_method_internal)(section, method, params)
+    return await to_async(_call_meraki_method_internal)(section, method, params, fields=fields)
 
 @mcp.tool()
 async def call_meraki_api_read(
@@ -694,7 +763,8 @@ async def call_meraki_api_read(
             'properties': {},
             'additionalProperties': True
         }
-    )
+    ),
+    fields: Fields = None
 ) -> str:
     """
     Call any read-only (get*/list*) Meraki API method. Use this for every read; it can never change anything.
@@ -705,6 +775,9 @@ async def call_meraki_api_read(
     Methods with a total_pages parameter return only the first page by default, which can be
     as few as 10 items. Pass "total_pages": "all" to read every page. For a network's
     clients use the getNetworkClients tool, because Meraki omits clients from large pages.
+
+    Pass fields to keep large lists small, e.g. fields=["name", "serial"]. It goes next to
+    parameters, not inside it. A wrong name returns the available ones.
 
     Args:
         section: SDK section (organizations, networks, wireless, switch, appliance, camera, devices, sensor, sm, etc.)
@@ -718,7 +791,7 @@ async def call_meraki_api_read(
             "method": method,
             "hint": "Use call_meraki_api for methods that make changes"
         })
-    return await to_async(_call_meraki_method_internal)(section, method, parameters)
+    return await to_async(_call_meraki_method_internal)(section, method, parameters, fields=fields)
 
 @mcp.tool()
 async def call_meraki_api(
@@ -761,33 +834,33 @@ async def call_meraki_api(
 ###################
 
 @mcp.tool()
-async def getOrganizations() -> str:
+async def getOrganizations(fields: Fields = None) -> str:
     """Get all organizations"""
-    return await call_meraki_method("organizations", "getOrganizations")
+    return await call_meraki_method("organizations", "getOrganizations", fields=fields)
 
 @mcp.tool()
-async def getOrganizationAdmins(organizationId: Optional[str] = None) -> str:
+async def getOrganizationAdmins(organizationId: Optional[str] = None, fields: Fields = None) -> str:
     """Get organization administrators"""
     params = {}
     if organizationId:
         params['organizationId'] = organizationId
-    return await call_meraki_method("organizations", "getOrganizationAdmins", **params)
+    return await call_meraki_method("organizations", "getOrganizationAdmins", fields=fields, **params)
 
 @mcp.tool()
-async def getOrganizationNetworks(organizationId: Optional[str] = None) -> str:
+async def getOrganizationNetworks(organizationId: Optional[str] = None, fields: Fields = None) -> str:
     """Get all organization networks"""
     params = {"total_pages": "all"}
     if organizationId:
         params['organizationId'] = organizationId
-    return await call_meraki_method("organizations", "getOrganizationNetworks", **params)
+    return await call_meraki_method("organizations", "getOrganizationNetworks", fields=fields, **params)
 
 @mcp.tool()
-async def getOrganizationDevices(organizationId: Optional[str] = None) -> str:
+async def getOrganizationDevices(organizationId: Optional[str] = None, fields: Fields = None) -> str:
     """Get all organization devices"""
     params = {"total_pages": "all"}
     if organizationId:
         params['organizationId'] = organizationId
-    return await call_meraki_method("organizations", "getOrganizationDevices", **params)
+    return await call_meraki_method("organizations", "getOrganizationDevices", fields=fields, **params)
 
 @mcp.tool()
 async def getNetwork(networkId: str) -> str:
@@ -796,7 +869,8 @@ async def getNetwork(networkId: str) -> str:
 
 @mcp.tool()
 async def getNetworkClients(
-    networkId: str, timespan: int = 86400, perPage: int = CLIENTS_PER_PAGE, maxPages: int = CLIENTS_MAX_PAGES
+    networkId: str, timespan: int = 86400, perPage: int = CLIENTS_PER_PAGE, maxPages: int = CLIENTS_MAX_PAGES,
+    fields: Fields = None
 ) -> str:
     """
     Get clients that used the network in the last timespan seconds. The list may be incomplete.
@@ -820,27 +894,31 @@ async def getNetworkClients(
 
     params = {"networkId": networkId, "timespan": timespan, "perPage": perPage, "total_pages": maxPages}
     response = json.loads(
-        await to_async(_call_meraki_method_internal)("networks", "getNetworkClients", params, fetch)
+        await to_async(_call_meraki_method_internal)("networks", "getNetworkClients", params, fetch, fields)
     )
     note = clients_note(perPage, maxPages, page_failed)
     if isinstance(response, list):
         return to_json({"_note": note, "_returned_items": len(response), "clients": response})
+    if "_fields_not_found" in response and "data" in response:
+        clients = response.pop("data")
+        return to_json({"_note": note, **response, "_returned_items": len(clients), "clients": clients})
     if response.get("_response_truncated"):
         return to_json({"_note": note, **response})
     return to_json(response)
 
 @mcp.tool()
-async def getNetworkEvents(networkId: str, productType: Optional[str] = None, perPage: int = 100) -> str:
+async def getNetworkEvents(networkId: str, productType: Optional[str] = None, perPage: int = 100,
+                           fields: Fields = None) -> str:
     """Get network events"""
     params = {"networkId": networkId, "perPage": perPage}
     if productType:
         params['productType'] = productType
-    return await call_meraki_method("networks", "getNetworkEvents", **params)
+    return await call_meraki_method("networks", "getNetworkEvents", fields=fields, **params)
 
 @mcp.tool()
-async def getNetworkDevices(networkId: str) -> str:
+async def getNetworkDevices(networkId: str, fields: Fields = None) -> str:
     """Get network devices"""
-    return await call_meraki_method("networks", "getNetworkDevices", networkId=networkId)
+    return await call_meraki_method("networks", "getNetworkDevices", fields=fields, networkId=networkId)
 
 @mcp.tool()
 async def getDevice(serial: str) -> str:
@@ -848,15 +926,15 @@ async def getDevice(serial: str) -> str:
     return await call_meraki_method("devices", "getDevice", serial=serial)
 
 @mcp.tool()
-async def getNetworkWirelessSsids(networkId: str) -> str:
+async def getNetworkWirelessSsids(networkId: str, fields: Fields = None) -> str:
     """Get wireless SSIDs"""
-    return await call_meraki_method("wireless", "getNetworkWirelessSsids", networkId=networkId)
+    return await call_meraki_method("wireless", "getNetworkWirelessSsids", fields=fields, networkId=networkId)
 
 # Switch Tools
 @mcp.tool()
-async def getDeviceSwitchPorts(serial: str) -> str:
+async def getDeviceSwitchPorts(serial: str, fields: Fields = None) -> str:
     """Get switch ports for a device"""
-    return await call_meraki_method("switch", "getDeviceSwitchPorts", serial=serial)
+    return await call_meraki_method("switch", "getDeviceSwitchPorts", fields=fields, serial=serial)
 
 @mcp.tool()
 async def updateDeviceSwitchPort(
@@ -1110,7 +1188,7 @@ async def get_mcp_config() -> str:
     })
 
 @mcp.tool()
-async def get_cached_response(filepath: str, offset: int = 0, limit: int = 10) -> str:
+async def get_cached_response(filepath: str, offset: int = 0, limit: int = 10, fields: Fields = None) -> str:
     """
     Retrieve a paginated slice of a cached response from a file
 
@@ -1148,12 +1226,23 @@ async def get_cached_response(filepath: str, offset: int = 0, limit: int = 10) -
                 "filepath": filepath
             })
 
+        not_found = []
+        if fields:
+            full_data = data
+            data, not_found = select_fields(full_data, fields)
+            if len(not_found) == len(set(fields)):
+                return to_json(fields_not_found_error(full_data, not_found))
+            if not_found and isinstance(data, dict):
+                data = {"_fields_not_found": not_found, "_available_fields": field_names(full_data), "data": data}
+
         # Handle list pagination
         if isinstance(data, list):
             total_items = len(data)
             paginated_data = data[offset:offset + limit]
+            selection = f", fields={fields}" if fields else ""
 
             return to_json({
+                **({"_fields_not_found": not_found, "_available_fields": field_names(full_data)} if not_found else {}),
                 "_paginated": True,
                 "_total_items": total_items,
                 "_offset": offset,
@@ -1162,7 +1251,7 @@ async def get_cached_response(filepath: str, offset: int = 0, limit: int = 10) -
                 "_has_more": (offset + limit) < total_items,
                 "_next_offset": offset + limit if (offset + limit) < total_items else None,
                 "_hints": {
-                    "next_page": f"get_cached_response(filepath='{filepath}', offset={offset + limit}, limit={limit})" if (offset + limit) < total_items else "No more pages",
+                    "next_page": f"get_cached_response(filepath='{filepath}', offset={offset + limit}, limit={limit}{selection})" if (offset + limit) < total_items else "No more pages",
                     "full_data_cli": f"cat {filepath} | jq '.data'",
                     "search_cli": f"cat {filepath} | jq '.data[] | select(.field == \"value\")'",
                     "count_cli": f"cat {filepath} | jq '.data | length'"
