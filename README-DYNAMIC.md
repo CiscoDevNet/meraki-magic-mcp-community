@@ -83,7 +83,7 @@ export READ_ONLY_MODE=true
 Discovery tools to find and use any API method:
 
 1. **list_all_methods** - Method counts per section, or the methods of one section when `section` is given
-2. **search_methods** - Search for methods by keyword (multiple terms must all match; optional `section` and `limit`, default 50 results)
+2. **search_methods** - Search for methods by keyword, such as `switch port`, or everyday phrase, such as `wifi password`. When no method name contains every term, it returns the closest related methods, best first (optional `section` and `limit`, default 50 results)
 3. **get_method_info** - Get parameter details for any method
 4. **get_mcp_config** - View MCP configuration
 5. **cache_stats** - View caching statistics

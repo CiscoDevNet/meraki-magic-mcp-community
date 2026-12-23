@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import meraki_mcp_config as config
+import meraki_sdk_index as sdk_index
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1111,6 +1112,181 @@ class DiscoveryToolTests(unittest.TestCase):
         self.assertNotIn("_truncated", huge)
 
 
+def sdk_dashboard(**kwargs):
+    import meraki
+
+    return meraki.DashboardAPI(api_key="dummy", suppress_logging=True, smart_flow_enabled=False, **kwargs)
+
+
+def sdk_method_index(dashboard):
+    return {
+        section: sorted(
+            name for name in dir(getattr(dashboard, section))
+            if not name.startswith("_") and callable(getattr(getattr(dashboard, section), name))
+        )
+        for section in config.SDK_SECTIONS
+    }
+
+
+@unittest.skipUnless(importlib.util.find_spec("meraki"), "Meraki SDK is not installed")
+class SdkIndexTests(unittest.TestCase):
+    """Run against the installed SDK, whose docstrings the parameter check and search rely on."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dashboard = sdk_dashboard()
+        cls.index = sdk_method_index(cls.dashboard)
+        cls.search = sdk_index.MethodSearch(
+            cls.index, lambda section, name: getattr(getattr(cls.dashboard, section), name))
+
+    def test_every_parameter_the_sdk_sends_is_accepted(self):
+        """A parameter missing from the docstring would be rejected although Meraki supports it."""
+        import inspect
+        import re
+
+        problems = []
+        for section, names in self.index.items():
+            for name in names:
+                method = getattr(getattr(self.dashboard, section), name)
+                sent = set()
+                for block in re.findall(r"_params = \[(.*?)\]", inspect.getsource(method), re.S):
+                    sent |= set(re.findall(r'"([^"]+)"', block))
+                accepted = sdk_index.accepted_parameters(method)
+                if accepted is None or sent - set(accepted):
+                    problems.append(f"{section}.{name}")
+        self.assertEqual([], problems)
+
+    def test_methods_that_cannot_send_their_parameters_are_known(self):
+        import inspect
+        import re
+
+        # Consumed by the SDK's paging helpers or by special cases, not sent under their own name
+        paging = {"total_pages", "direction", "event_log_end_time"}
+        unsent = {}
+        for section, names in self.index.items():
+            for name in names:
+                method = getattr(getattr(self.dashboard, section), name)
+                code = inspect.getsource(method).split('"""', 2)[2]
+                missing = [
+                    parameter for parameter in sdk_index.accepted_parameters(method)
+                    if parameter not in paging and not re.search(rf"\b{parameter}\b", code)
+                ]
+                if missing:
+                    unsent[name] = tuple(missing)
+        self.assertEqual(sdk_index.UNSENT_PARAMETERS, unsent)
+
+    def test_unknown_parameters_are_named_with_a_suggestion(self):
+        method = self.dashboard.networks.updateNetwork
+        self.assertIsNone(sdk_index.unknown_parameters_error("updateNetwork", method, {"networkId": "N", "name": "x"}))
+        error = sdk_index.unknown_parameters_error(
+            "updateNetwork", method, {"networkId": "N", "nmae": "x", "time_zone": "UTC", "zzz": 1})
+        self.assertEqual(["nmae", "time_zone", "zzz"], error["unknown_parameters"])
+        self.assertEqual({"nmae": "name", "time_zone": "timeZone"}, error["did_you_mean"])
+        self.assertIn("enrollmentString", error["accepted_parameters"])
+
+    def test_everyday_phrases_find_the_right_method(self):
+        for phrase, expected in {
+            "wifi password": "updateNetworkWirelessSsid",
+            "change ssid": "updateNetworkWirelessSsid",
+            "block website": "updateNetworkApplianceContentFiltering",
+            "who is connected": "getNetworkClients",
+            "offline devices": "getOrganizationDevicesStatuses",
+            "rename device": "updateDevice",
+            "restart access point": "rebootDevice",
+            "is my internet down": "getOrganizationUplinksStatuses",
+            "guest wifi splash page": "getNetworkWirelessSsidSplashSettings",
+            "neighbors of a device": "getDeviceLldpCdp",
+            "battery level": "getOrganizationSensorReadingsLatest",
+            "humidity": "getOrganizationSensorReadingsLatest",
+            "blocked urls": "getNetworkApplianceContentFiltering",
+            "renaming a network": "updateNetwork",
+        }.items():
+            with self.subTest(phrase=phrase):
+                self.assertIn(expected, [name for _, name in self.search.related(phrase)[:10]])
+        for phrase in ("who changed the config", "config change history", "what changed yesterday"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual("getOrganizationConfigurationChanges", self.search.related(phrase)[0][1])
+        self.assertEqual([], self.search.related("xyzzy"))
+        self.assertEqual([], self.search.related("!?"))
+        # Deletions rank below the same method for reading, unless asked for
+        names = [name for _, name in self.search.related("who changed the config")]
+        self.assertNotIn("deleteOrganizationConfigTemplate", names)
+        self.assertEqual("deleteNetworkWirelessSsidIdentityPsk", self.search.related("remove a wifi identity psk")[0][1])
+        self.assertEqual({"switch"}, {section for section, _ in self.search.related("wifi port", "switch")})
+
+
+@unittest.skipUnless(importlib.util.find_spec("meraki"), "Meraki SDK is not installed")
+class DynamicServerSdkTests(unittest.TestCase):
+    """The dynamic server on top of the real SDK, with its HTTP requests recorded."""
+
+    @contextmanager
+    def _module(self, read_only="false"):
+        import httpx
+
+        requests = []
+
+        def respond(request):
+            requests.append((request.method, request.url.path, request.content))
+            return httpx.Response(200, json={"ok": True})
+
+        with patch.dict(
+            os.environ,
+            {"MERAKI_API_KEY": "dummy", "READ_ONLY_MODE": read_only, "ENABLE_FILE_CACHING": "false"}, clear=True
+        ), fake_runtime_modules():
+            module = load_script_module("meraki-mcp-dynamic.py", "test_dynamic_real_sdk")
+            sys.modules.pop("meraki")
+            module.dashboard = sdk_dashboard()
+            module._METHOD_INDEX = sdk_method_index(module.dashboard)
+            module._method_search = sdk_index.MethodSearch(
+                module._METHOD_INDEX, lambda section, name: getattr(getattr(module.dashboard, section), name))
+            module.dashboard._session._client = httpx.Client(transport=httpx.MockTransport(respond))
+            yield module, requests
+
+    def test_misspelled_parameters_never_reach_meraki(self):
+        with self._module() as (module, requests):
+            def call(method, params):
+                return json.loads(module._call_meraki_method_internal("networks", method, params))
+
+            self.assertEqual({"nmae": "name"}, call("updateNetwork", {"networkId": "N", "nmae": "x"})["did_you_mean"])
+            self.assertEqual("Unknown parameters", call("getNetworkClients", {"networkId": "N", "statues": []})["error"])
+            # Not asked to confirm a call that cannot work
+            self.assertEqual("Unknown parameters", call("deleteNetwork", {"networkID": "N"})["error"])
+            response = json.loads(module._call_meraki_method_internal(
+                "wireless", "deleteOrganizationWirelessSsidsProfilesAssignments",
+                {"organizationId": "1", "ssid": {"number": 0}}))
+            self.assertEqual(["ssid", "network"], response["unsent_parameters"])
+            self.assertEqual([], requests)
+
+            self.assertEqual({"ok": True}, call("updateNetwork", {"networkId": "N", "name": "x"}))
+            self.assertEqual([("PUT", "/api/v1/networks/N", b'{"name":"x"}')], requests)
+
+    def test_read_only_mode_is_reported_before_unknown_parameters(self):
+        with self._module(read_only="true") as (module, requests):
+            response = json.loads(module._call_meraki_method_internal("networks", "updateNetwork", {"nmae": "x"}))
+            self.assertIn("READ_ONLY_MODE", response["error"])
+            self.assertEqual([], requests)
+
+    def test_search_falls_back_to_related_methods(self):
+        with self._module() as (module, _):
+            def search(*args, **kwargs):
+                return json.loads(asyncio.run(module.search_methods(*args, **kwargs)))
+
+            related = search("block website")
+            self.assertTrue(related["_related"])
+            self.assertIn("updateNetworkApplianceContentFiltering", [match["method"] for match in related["results"]])
+            many = search("who is connected")
+            self.assertLessEqual(len(many["results"]), module.SEARCH_RELATED_LIMIT)
+            self.assertNotIn("_related", search("delete a network"))
+            self.assertIn("deleteNetwork", search("delete a network")["results"]["networks"])
+            self.assertEqual(0, search("xyzzy")["total_matches"])
+
+    def test_method_info_lists_optional_parameters(self):
+        with self._module() as (module, _):
+            info = json.loads(asyncio.run(module.get_method_info("networks", "updateNetwork")))
+            self.assertEqual(["networkId"], list(info["parameters"]))
+            self.assertIn("timeZone", info["optional_parameters"])
+
+
 class CompactOutputTests(unittest.TestCase):
     def test_to_json_is_compact_and_round_trips(self):
         data = {"a": [1, 2, {"b": None}], "c": "x y", "d": True}
@@ -1326,7 +1502,8 @@ class DeploymentDefaultsTests(unittest.TestCase):
         users = re.findall(r"^USER\s+(\S+)", dockerfile, flags=re.M)
         self.assertTrue(users, "Dockerfile must set USER")
         self.assertNotIn(users[-1], ("root", "0"))
-        self.assertIn("meraki_mcp_config.py", dockerfile)
+        for module in ("meraki_mcp_config.py", "meraki_mcp_server.py", "meraki_sdk_index.py"):
+            self.assertIn(module, dockerfile)
 
     def test_compose_publishes_on_loopback_by_default_and_requires_the_token(self):
         compose = (ROOT / "docker-compose.yml").read_text()

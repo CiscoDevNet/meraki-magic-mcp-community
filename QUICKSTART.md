@@ -149,7 +149,7 @@ If a method needs `organizationId` and you don't provide it, the server uses `ME
 ## Discovery workflow
 
 1. **Find the method** with `search_methods`
-2. **Check its parameters** with `get_method_info`
+2. **Check its parameters** with `get_method_info`. `call_meraki_api` rejects parameter names the method does not have
 3. **Call it** with `call_meraki_api`
 
 Example:
