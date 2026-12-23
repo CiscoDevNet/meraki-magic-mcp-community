@@ -5,7 +5,7 @@
 import hmac
 import json
 import os
-from typing import Any, Callable, Mapping, MutableMapping
+from typing import Any, Callable, Iterable, Mapping, MutableMapping
 
 
 DEFAULT_MERAKI_BASE_URL = "https://api.meraki.com/api/v1"
@@ -153,6 +153,85 @@ def to_json(data: Any) -> str:
     and costs roughly 40% more tokens on typical Meraki list responses.
     """
     return json.dumps(data, separators=(",", ":"))
+
+
+# Some responses wrap their list in an object, next to paging details
+_LIST_WRAPPERS = ("items", "events")
+_FIELD_NAMES_LIMIT = 60
+
+
+def select_fields(data: Any, fields: Iterable[str]) -> tuple[Any, list[str]]:
+    """Keep only the given fields of a response; return it with the fields that were not found.
+
+    A dot reaches into objects and lists: "lan.ip" keeps the ip inside lan. For a list, and
+    for a list wrapped as {"items": [...]}, the fields are those of each entry.
+    """
+    fields = list(dict.fromkeys(fields))
+    if isinstance(data, dict):
+        for wrapper in _LIST_WRAPPERS:
+            if isinstance(data.get(wrapper), list) and not any(field.split(".")[0] in data for field in fields):
+                entries, not_found = select_fields(data[wrapper], fields)
+                return {**data, wrapper: entries}, not_found
+
+    found = set()
+
+    def pick(value: Any, wanted: list[tuple[str, str]]) -> Any:
+        """wanted holds each full field name with the part of its path that is left at this level."""
+        if isinstance(value, list):
+            if not value:
+                found.update(field for field, _ in wanted)  # nothing to judge the name by
+            return [pick(entry, wanted) for entry in value]
+        if not isinstance(value, dict):
+            if value is None:
+                found.update(field for field, _ in wanted)
+            return value
+        deeper: dict[str, list[tuple[str, str]]] = {}
+        whole = set()
+        for field, path in wanted:
+            key, _, rest = path.partition(".")
+            if key not in value:
+                continue
+            if rest:
+                deeper.setdefault(key, []).append((field, rest))
+            else:
+                whole.add(key)
+                found.add(field)
+        picked = {}
+        for key, entry in value.items():
+            if key in deeper:
+                inner = pick(entry, deeper[key])
+                if key not in whole and isinstance(entry, (dict, list, type(None))):
+                    picked[key] = inner
+            if key in whole:
+                picked[key] = entry
+        return picked
+
+    selected = pick(data, [(field, field) for field in fields])
+    return selected, [field for field in fields if field not in found]
+
+
+def field_names(data: Any) -> list[str]:
+    """List the names select_fields accepts for this response, such as "name" and "lan.ip"."""
+    if isinstance(data, dict):
+        for wrapper in _LIST_WRAPPERS:
+            if isinstance(data.get(wrapper), list):
+                data = data[wrapper]
+                break
+    names: dict[str, None] = {}
+
+    def collect(value: Any, prefix: str) -> None:
+        if isinstance(value, list):
+            for entry in value:
+                collect(entry, prefix)
+        elif isinstance(value, dict):
+            for key, entry in value.items():
+                names[prefix + key] = None
+                if prefix.count(".") < 2:
+                    collect(entry, f"{prefix}{key}.")
+
+    collect(data, "")
+    # Names on the outside first, so that a cut leaves out only the deepest ones
+    return sorted(names, key=lambda name: name.count("."))[:_FIELD_NAMES_LIMIT]
 
 
 def parse_bool(value: Any, default: bool = False) -> bool:

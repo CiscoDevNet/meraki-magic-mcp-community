@@ -220,7 +220,7 @@ organizations  updateOrganizationAdmin
 
 ## Large responses
 
-Responses above `MAX_RESPONSE_TOKENS` are saved to a cache file and returned as a short preview with the file path. Use `get_cached_response` to page through the full data. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for details.
+Responses above `MAX_RESPONSE_TOKENS` are saved to a cache file and returned as a short preview with the file path. To get a whole list at once, repeat the call with only the `fields` you need, such as `["name", "serial"]`; this reuses the cached response. Use `get_cached_response` to page through the full data. See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for details.
 
 ## Error messages
 
