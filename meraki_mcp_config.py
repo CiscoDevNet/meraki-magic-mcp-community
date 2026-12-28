@@ -358,7 +358,7 @@ def guard_write_operation(
 
 
 # Tools that never change anything but whose names do not start with a read prefix.
-READ_ONLY_TOOLS = ("call_meraki_api_read", "search_methods", "cache_stats")
+READ_ONLY_TOOLS = ("call_meraki_api_read", "preview_change", "search_methods", "cache_stats")
 
 
 def tool_annotation_hints(tool_name: str) -> dict[str, bool]:

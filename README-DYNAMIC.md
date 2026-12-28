@@ -78,6 +78,16 @@ export READ_ONLY_MODE=true
 
 `MERAKI_PYTHON_SDK_CALLER` defaults to `MagicMCP CiscoDevNet` and must follow the [Meraki user agent format](https://developer.cisco.com/meraki/api-v1/user-agents-overview/).
 
+## Preview Changes
+
+`preview_change` takes the same arguments as `call_meraki_api` and changes nothing, so it also works in read-only mode. It reads the current settings from Meraki and returns:
+
+- for an `update*` method, the current and proposed value of every setting that would change. Meraki replaces lists as a whole, so for lists such as firewall rules it shows the entries that would be removed, added or reordered
+- for a `delete*` or `remove*` method, what would be deleted
+- for other methods, or where Meraki offers no way to read the current settings, a note that they cannot be compared
+
+The tool descriptions ask the AI to preview updates and deletions and wait for your approval. The server does not enforce this, so keep the approval prompt for `call_meraki_api` on in your MCP client.
+
 ## Helper Tools Included
 
 Discovery tools to find and use any API method:
